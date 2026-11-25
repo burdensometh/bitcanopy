@@ -1,0 +1,14 @@
+[package]
+name = "bitcanopy"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Seekable low-bit-depth raster band codec"
+license = "UNLICENSED"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "bitcanopy"
+path = "src/main.rs"

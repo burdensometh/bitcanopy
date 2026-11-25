@@ -1,0 +1,133 @@
+use crate::format::{Entry, ErrorKind, Fault, Stage};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PhysicalSpan {
+    pub offset: u64,
+    pub end: u64,
+    pub ordinal: u32,
+}
+
+impl PhysicalSpan {
+    pub(crate) fn from_entry(entry: Entry) -> Self {
+        Self {
+            offset: entry.offset,
+            end: entry.end().expect("validated directory entry"),
+            ordinal: entry.band.ordinal,
+        }
+    }
+
+    pub fn len(self) -> u64 {
+        self.end - self.offset
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.end == self.offset
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LayoutGap {
+    pub offset: u64,
+    pub length: u64,
+}
+
+impl LayoutGap {
+    fn between(start: u64, end: u64) -> Self {
+        Self { offset: start, length: end - start }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CoverageSummary {
+    pub payload_bytes: u64,
+    pub addressable_bytes: u64,
+    pub unresolved_bytes: u64,
+    pub gap_count: usize,
+    pub largest_gap_bytes: u64,
+    pub overlapping_components: usize,
+}
+
+pub(super) struct Layout {
+    spans: Vec<PhysicalSpan>,
+    gaps: Vec<LayoutGap>,
+    conflicts: Vec<(u32, Fault)>,
+    summary: CoverageSummary,
+}
+
+impl Layout {
+    pub(super) fn from_entries(
+        entries: impl Iterator<Item = Entry>,
+        count_bound: usize,
+        start: u64,
+        end: u64,
+    ) -> Result<Self, Fault> {
+        let mut spans = allocated(count_bound)?;
+        spans.extend(entries.map(PhysicalSpan::from_entry));
+        spans.sort_unstable_by_key(|span| (span.offset, span.end, span.ordinal));
+
+        let mut gaps = allocated(spans.len() + 1)?;
+        let mut conflicts = allocated(spans.len())?;
+        let mut summary = CoverageSummary {
+            payload_bytes: end.saturating_sub(start),
+            ..CoverageSummary::default()
+        };
+        let mut cursor = start.min(end);
+        let mut first = 0;
+        while first < spans.len() {
+            let reference = spans[first];
+            record_gap(&mut gaps, &mut summary, cursor, reference.offset);
+            let (next, group_end) = component(&spans, first);
+            if next == first + 1 {
+                summary.addressable_bytes += reference.len();
+            } else {
+                summary.overlapping_components += 1;
+                for span in &spans[first..next] {
+                    conflicts.push((
+                        span.ordinal,
+                        Fault::new(
+                            ErrorKind::DirectoryConflict,
+                            Stage::Directory,
+                            format!("ambiguous physical ownership in byte region {}..{}", reference.offset, group_end),
+                        ).at(span.offset).in_band(span.ordinal),
+                    ));
+                }
+            }
+            cursor = group_end;
+            first = next;
+        }
+        record_gap(&mut gaps, &mut summary, cursor, end);
+        summary.unresolved_bytes = summary.payload_bytes - summary.addressable_bytes;
+        Ok(Self { spans, gaps, conflicts, summary })
+    }
+
+    pub(super) fn into_parts(self) -> (Vec<PhysicalSpan>, Vec<LayoutGap>, Vec<(u32, Fault)>, CoverageSummary) {
+        (self.spans, self.gaps, self.conflicts, self.summary)
+    }
+}
+
+fn record_gap(gaps: &mut Vec<LayoutGap>, summary: &mut CoverageSummary, start: u64, end: u64) {
+    if start < end {
+        let gap = LayoutGap::between(start, end);
+        summary.gap_count += 1;
+        summary.largest_gap_bytes = summary.largest_gap_bytes.max(gap.length);
+        gaps.push(gap);
+    }
+}
+
+fn component(spans: &[PhysicalSpan], first: usize) -> (usize, u64) {
+    let mut next = first + 1;
+    let mut right = spans[first].end;
+    while let Some(span) = spans.get(next).filter(|span| span.offset < right) {
+        right = right.max(span.end);
+        next += 1;
+    }
+    (next, right)
+}
+
+fn allocated<T>(count: usize) -> Result<Vec<T>, Fault> {
+    let mut target = Vec::new();
+    target.try_reserve_exact(count).map_err(|_| {
+        Fault::allocation(Stage::Directory, count.saturating_mul(std::mem::size_of::<T>()))
+    })?;
+    Ok(target)
+}
