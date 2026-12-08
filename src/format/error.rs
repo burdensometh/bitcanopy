@@ -101,6 +101,10 @@ pub struct Fault {
     pub band: Option<u32>,
     pub plane: Option<u8>,
     pub row: Option<u32>,
+    /// Ordinals whose directory entries make competing claims on the same
+    /// physical storage. Sorted and deduplicated so the report never depends
+    /// on the order in which directory slots were visited.
+    pub claimants: Vec<u32>,
     detail: String,
 }
 
@@ -114,6 +118,7 @@ impl Fault {
             band: None,
             plane: None,
             row: None,
+            claimants: Vec::new(),
         }
     }
 
@@ -138,6 +143,16 @@ impl Fault {
 
     pub fn in_row(mut self, row: u32) -> Self {
         self.row = Some(row);
+        self
+    }
+
+    /// Records the full set of ordinals contesting the same physical region.
+    /// The list is sorted and deduplicated, making the conflict independent of
+    /// directory slot order; the reported band's own ordinal is always present.
+    pub fn with_claimants(mut self, mut ordinals: Vec<u32>) -> Self {
+        ordinals.sort_unstable();
+        ordinals.dedup();
+        self.claimants = ordinals;
         self
     }
 
@@ -185,6 +200,15 @@ impl fmt::Display for Fault {
         }
         if let Some(offset) = self.offset {
             write!(format, " offset={offset}")?;
+        }
+        if self.claimants.len() > 1 {
+            write!(format, " claimants=")?;
+            for (index, ordinal) in self.claimants.iter().enumerate() {
+                if index > 0 {
+                    write!(format, ",")?;
+                }
+                write!(format, "{ordinal}")?;
+            }
         }
         write!(format, ": {}", self.detail)
     }

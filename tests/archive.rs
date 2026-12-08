@@ -279,6 +279,189 @@ fn band_start(bytes: &[u8], index: usize) -> usize {
     u64::from_le_bytes(bytes[start + 8..start + 16].try_into().unwrap()) as usize
 }
 
+fn band_length(bytes: &[u8], index: usize) -> usize {
+    let start = 48 + index * 40;
+    u64::from_le_bytes(bytes[start + 16..start + 24].try_into().unwrap()) as usize
+}
+
+/// Rewrites a directory entry's physical pointer (offset and length) and
+/// recomputes the 40-byte entry checksum, leaving the claimed band checksum
+/// untouched so the pointer mismatch shows up at band verification time.
+fn repoint_entry(bytes: &mut [u8], index: usize, offset: u64, length: u64) {
+    let start = 48 + index * 40;
+    bytes[start + 8..start + 16].copy_from_slice(&offset.to_le_bytes());
+    bytes[start + 16..start + 24].copy_from_slice(&length.to_le_bytes());
+    let digest = bitcanopy::format::checksum(&bytes[start..start + 36]);
+    bytes[start + 36..start + 40].copy_from_slice(&digest.to_le_bytes());
+}
+
+#[test]
+fn bad_pointer_into_healthy_band_does_not_quarantine_the_owner() {
+    // Band 1's directory entry is repointed into band 2's storage. Band 2's
+    // own evidence still confirms identity and integrity, so it must remain
+    // readable; only band 1 is rejected, under its original band number.
+    let (mut bytes, image) = setup(Compression::Raw);
+    let victim: u32 = 2;
+    let target_offset = band_start(&bytes, victim as usize) as u64;
+    let target_length = band_length(&bytes, victim as usize) as u64;
+    repoint_entry(&mut bytes, 1, target_offset, target_length);
+
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let slot = opened.catalog().slot(victim).unwrap();
+    assert!(slot.entry().is_some(), "the confirmed owner stays addressable");
+    let bad = opened.catalog().slot(1).unwrap();
+    assert!(bad.entry().is_none());
+    assert_eq!(bad.fault().unwrap().band, Some(1));
+
+    let recovered = opened.extract(opened.geometry().full_rect(), 6).unwrap();
+    assert_eq!(recovered.audit.verified(), 2);
+    let faults: Vec<_> = recovered.audit.faults().collect();
+    assert_eq!(faults.len(), 1);
+    assert_eq!(faults[0].band, Some(1), "unowned region keeps its original band number");
+    for y in 0..7 {
+        for x in 0..13 {
+            if (3..6).contains(&y) {
+                assert_eq!(recovered.image.sample(x, y), None);
+            } else {
+                assert_eq!(recovered.image.sample(x, y), image.pixel(x, y));
+            }
+        }
+    }
+    // The victim band's rows must survive the crop rather than being cut out.
+    for y in 6..7 {
+        assert_eq!(recovered.image.row(y).unwrap(), image.row(y).unwrap());
+    }
+}
+
+#[test]
+fn overlap_resolution_does_not_depend_on_directory_slot_order() {
+    // A repointed band 0 claims storage inside band 1. Reversing which entry
+    // sorts first physically must not change which band survives.
+    for swap in [false, true] {
+        let (mut bytes, _) = setup(Compression::Raw);
+        let (bad_ordinal, good_ordinal) = if swap {
+            let offset = band_start(&bytes, 0) as u64;
+            let length = band_length(&bytes, 0) as u64;
+            repoint_entry(&mut bytes, 1, offset, length);
+            (1, 0)
+        } else {
+            let offset = band_start(&bytes, 1) as u64;
+            let length = band_length(&bytes, 1) as u64;
+            repoint_entry(&mut bytes, 0, offset, length);
+            (0, 1)
+        };
+        let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+        assert!(opened.catalog().slot(good_ordinal).unwrap().entry().is_some());
+        let bad = opened.catalog().slot(bad_ordinal).unwrap();
+        assert!(bad.entry().is_none());
+        assert_eq!(bad.fault().unwrap().band, Some(bad_ordinal));
+        let audit = opened.audit().unwrap();
+        assert_eq!(audit.verified(), 2);
+        assert_eq!(audit.rejected(), 1);
+    }
+}
+
+#[test]
+fn genuinely_conflicting_evidence_keeps_both_claimants_ambiguous() {
+    // Two entries overlap physically and each points at storage whose BNDC
+    // identity matches that entry's slot and whose CRC matches that entry's
+    // digest: the inner band-1 payload is nested inside band 0's extent. Both
+    // claims are equally valid evidence, so neither side may win by slot order.
+    let bytes = nested_band_archive();
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let report = opened.audit().unwrap();
+    let rejected: Vec<u32> = report
+        .faults()
+        .filter(|fault| fault.kind == ErrorKind::DirectoryConflict)
+        .filter_map(|fault| fault.band)
+        .collect();
+    assert_eq!(rejected, vec![0, 1], "both claimants stay ambiguous, no side is picked");
+    for fault in report.faults().filter(|fault| fault.kind == ErrorKind::DirectoryConflict) {
+        assert_eq!(fault.claimants, vec![0, 1], "claimants are sorted and order-independent");
+    }
+    assert_eq!(report.verified(), 0);
+}
+
+/// Builds a 2-band archive in which band 1's complete, checksum-valid payload
+/// is nested inside band 0's physical extent, so both directory entries find
+/// confirming checksum and identity evidence over the same shared bytes.
+fn nested_band_archive() -> Vec<u8> {
+    use bitcanopy::format::{checksum, BandGeometry, BandHeader, Entry, Header, Geometry};
+
+    let geometry = Geometry::new(8, 2, 1, 1).unwrap();
+    let header = Header::new(geometry);
+    let payload_start = header.payload_start();
+
+    fn raw_descriptor(relative_start: u32, row: u8) -> [u8; 20] {
+        let mut record = [0u8; 20];
+        record[0] = 0; // bit 0
+        record[1] = 0; // raw codec
+        record[4..8].copy_from_slice(&relative_start.to_le_bytes());
+        record[8..12].copy_from_slice(&1u32.to_le_bytes());
+        record[12..16].copy_from_slice(&1u32.to_le_bytes());
+        record[16..20].copy_from_slice(&checksum(&[row]).to_le_bytes());
+        record
+    }
+
+    // Inner band 1: prefix + descriptor + one packed row, fully self-consistent.
+    let band1_geometry = geometry.band(1).unwrap();
+    let band1_descriptor = raw_descriptor(40, 0xaa);
+    let band1_prefix = BandHeader {
+        band: band1_geometry,
+        planes: 1,
+        descriptors_digest: checksum(&band1_descriptor),
+    }
+    .encode();
+    let mut band1_payload = Vec::new();
+    band1_payload.extend_from_slice(&band1_prefix);
+    band1_payload.extend_from_slice(&band1_descriptor);
+    band1_payload.push(0xaa);
+
+    // Outer band 0 is itself a complete, checksum-valid band whose extent
+    // contains band 1. Its own row byte sits before the nested payload.
+    let nested_at = 64u32;
+    let band0_descriptor = raw_descriptor(40, 0x55);
+    let band0_geometry = geometry.band(0).unwrap();
+    let band0_prefix = BandHeader {
+        band: band0_geometry,
+        planes: 1,
+        descriptors_digest: checksum(&band0_descriptor),
+    }
+    .encode();
+    let band0_length = nested_at + band1_payload.len() as u32 + 32;
+    let mut payload = vec![0u8; band0_length as usize];
+    payload[..20].copy_from_slice(&band0_prefix);
+    payload[20..40].copy_from_slice(&band0_descriptor);
+    payload[40] = 0x55;
+    payload[nested_at as usize..nested_at as usize + band1_payload.len()]
+        .copy_from_slice(&band1_payload);
+    let band0_digest = checksum(&payload);
+
+    let band0_offset = payload_start;
+    let band1_offset = band0_offset + u64::from(nested_at);
+    let entry0 = Entry {
+        band: BandGeometry { ordinal: 0, y: 0, rows: 1 },
+        offset: band0_offset,
+        length: u64::from(band0_length),
+        digest: band0_digest,
+    };
+    let entry1 = Entry {
+        band: band1_geometry,
+        offset: band1_offset,
+        length: band1_payload.len() as u64,
+        digest: checksum(&band1_payload),
+    };
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&header.encode());
+    out.extend_from_slice(&entry0.encode());
+    out.extend_from_slice(&entry1.encode());
+    assert_eq!(out.len() as u64, payload_start);
+    out.extend_from_slice(&payload);
+    assert_eq!(out.len() as u64, band0_offset + u64::from(band0_length));
+    out
+}
+
 struct Fragmented {
     data: Cursor<Vec<u8>>,
     fail_start: u64,

@@ -35,7 +35,9 @@ Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 
 | 32 | 4 | Band ordinal |
 | 36 | 4 | Checksum over preceding 36 bytes |
 
-Directory entries appear at their ordinal regardless of physical band order. Entries must point into the payload after the fixed directory. Entries in an overlapping group have ambiguous ownership and are unavailable. The reader continues with other entries. Archive and band length are subject to decoder limits.
+Directory entries appear at their ordinal regardless of physical band order. Entries must point into the payload after the fixed directory. The reader continues with other entries. Archive and band length are subject to decoder limits.
+
+Entries whose byte ranges overlap are not rejected on geometry alone. For each entry in an overlapping group the reader independently verifies the band checksum and the in-band spatial identity (ordinal, first y and row count). An entry whose own evidence fails is unavailable under its original band number and never affects entries whose evidence still confirms them. Only when two or more entries present confirming evidence over the same shared region is ownership genuinely ambiguous: every confirming claimant is then reported unavailable together with the full, order-independent list of competing ordinals, and the result must not depend on directory slot order.
 
 ## Band prefix and plane table
 

@@ -7,6 +7,7 @@ use crate::format::{
 use crate::meter::{InputKind, Meter};
 
 use super::layout::Layout;
+use super::ownership;
 use super::{CoverageSummary, DirectorySummary, LayoutGap, PhysicalSpan, Source, WindowPlan};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +70,17 @@ impl Catalog {
             header.payload_start(),
             source_length,
         )?;
-        let (mut spans, gaps, conflicts, coverage) = layout.into_parts();
+        let (spans, gaps, overlaps, base_coverage) = layout.into_parts();
+        // Geometric overlap is only a hypothesis: entries keep their storage
+        // until their own checksum and identity evidence is examined. A broken
+        // entry that points into a healthy band must not mark that band bad.
+        let conflicts = ownership::resolve(source, meter, header.geometry, &slots, &overlaps)?;
         for (ordinal, fault) in conflicts {
             slots[ordinal as usize].status = SlotStatus::Unavailable(fault);
         }
+        let mut spans = spans;
         spans.retain(|span| slots[span.ordinal as usize].entry().is_some());
+        let coverage = recompute_coverage(&spans, &gaps, base_coverage);
         Ok(Self { header, slots, spans, gaps, coverage, source_length })
     }
 
@@ -135,6 +142,25 @@ impl Catalog {
         let range = self.window(rect)?;
         Ok(&self.slots[range.start as usize..range.end as usize])
     }
+}
+
+/// Rebuilds the physical coverage counters after ownership resolution so the
+/// retained, independently verified bands count as addressable while only the
+/// genuinely contested or disproven bytes remain unresolved.
+fn recompute_coverage(
+    spans: &[PhysicalSpan],
+    gaps: &[LayoutGap],
+    base: CoverageSummary,
+) -> CoverageSummary {
+    let mut summary = base;
+    summary.addressable_bytes = spans.iter().map(|span| span.len()).sum();
+    summary.unresolved_bytes = summary.payload_bytes.saturating_sub(summary.addressable_bytes);
+    debug_assert_eq!(
+        summary.gap_count,
+        gaps.len(),
+        "ownership resolution must not change physical gap layout",
+    );
+    summary
 }
 
 fn read_slot<R: Read + Seek>(

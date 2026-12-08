@@ -1,4 +1,4 @@
-use crate::format::{Entry, ErrorKind, Fault, Stage};
+use crate::format::{Entry, Fault, Stage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PhysicalSpan {
@@ -37,6 +37,17 @@ impl LayoutGap {
     }
 }
 
+/// A connected component of directory entries whose physical byte ranges
+/// overlap. Ownership of the shared bytes cannot be settled from geometry
+/// alone: the catalog must verify each entry's own checksum and spatial
+/// identity evidence before deciding who, if anyone, owns the storage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapGroup {
+    pub region_start: u64,
+    pub region_end: u64,
+    pub ordinals: Vec<u32>,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CoverageSummary {
     pub payload_bytes: u64,
@@ -50,7 +61,7 @@ pub struct CoverageSummary {
 pub(super) struct Layout {
     spans: Vec<PhysicalSpan>,
     gaps: Vec<LayoutGap>,
-    conflicts: Vec<(u32, Fault)>,
+    overlaps: Vec<OverlapGroup>,
     summary: CoverageSummary,
 }
 
@@ -66,7 +77,7 @@ impl Layout {
         spans.sort_unstable_by_key(|span| (span.offset, span.end, span.ordinal));
 
         let mut gaps = allocated(spans.len() + 1)?;
-        let mut conflicts = allocated(spans.len())?;
+        let mut overlaps = allocated(spans.len())?;
         let mut summary = CoverageSummary {
             payload_bytes: end.saturating_sub(start),
             ..CoverageSummary::default()
@@ -80,28 +91,29 @@ impl Layout {
             if next == first + 1 {
                 summary.addressable_bytes += reference.len();
             } else {
+                // Geometry alone never decides ownership. Record the contested
+                // region; the catalog resolves it from per-band evidence.
                 summary.overlapping_components += 1;
-                for span in &spans[first..next] {
-                    conflicts.push((
-                        span.ordinal,
-                        Fault::new(
-                            ErrorKind::DirectoryConflict,
-                            Stage::Directory,
-                            format!("ambiguous physical ownership in byte region {}..{}", reference.offset, group_end),
-                        ).at(span.offset).in_band(span.ordinal),
-                    ));
-                }
+                let mut ordinals = allocated(next - first)?;
+                ordinals.extend(spans[first..next].iter().map(|span| span.ordinal));
+                overlaps.push(OverlapGroup {
+                    region_start: reference.offset,
+                    region_end: group_end,
+                    ordinals,
+                });
             }
             cursor = group_end;
             first = next;
         }
         record_gap(&mut gaps, &mut summary, cursor, end);
         summary.unresolved_bytes = summary.payload_bytes - summary.addressable_bytes;
-        Ok(Self { spans, gaps, conflicts, summary })
+        Ok(Self { spans, gaps, overlaps, summary })
     }
 
-    pub(super) fn into_parts(self) -> (Vec<PhysicalSpan>, Vec<LayoutGap>, Vec<(u32, Fault)>, CoverageSummary) {
-        (self.spans, self.gaps, self.conflicts, self.summary)
+    pub(super) fn into_parts(
+        self,
+    ) -> (Vec<PhysicalSpan>, Vec<LayoutGap>, Vec<OverlapGroup>, CoverageSummary) {
+        (self.spans, self.gaps, self.overlaps, self.summary)
     }
 }
 
