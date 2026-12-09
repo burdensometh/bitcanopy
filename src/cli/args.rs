@@ -16,6 +16,7 @@ const VALUES: &[&str] = &[
     "band-rows",
     "codec",
     "coverage",
+    "depth",
     "fill",
     "max-archive-bytes",
     "max-band-bytes",
@@ -72,6 +73,7 @@ pub(super) enum Command {
         destination: PathBuf,
         export: Export,
         encoding: Encoding,
+        depth: Option<u8>,
     },
 }
 
@@ -154,7 +156,13 @@ pub(super) fn parse(mut words: impl Iterator<Item = OsString>) -> Result<Command
             let [source, destination] = args.paths::<2>()?;
             let export = args.export(limits)?;
             let encoding = args.encode(limits)?;
-            Command::Repack { source, destination, export, encoding }
+            let depth = args.number::<u8>("depth")?;
+            if let Some(depth) = depth {
+                if !(1..=8).contains(&depth) {
+                    return Err(Failure::usage("--depth must be between 1 and 8"));
+                }
+            }
+            Command::Repack { source, destination, export, encoding, depth }
         }
         _ => return Err(Failure::usage(format!("unknown command {}", verb.to_string_lossy()))),
     };

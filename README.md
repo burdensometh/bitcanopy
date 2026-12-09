@@ -29,6 +29,8 @@ CLI exit 0 means complete, 2 means a partial or differing result, 1 means the op
 
 `--stream` on `pack` and `pack-masks` reads rows in order and stages one input band. The output archive is still seekable. The stream accepts forward physical bands and either plane order. `--stream` on `extract` writes verified band intersections to a staged image. File commands write each artifact via a unique temporary file in the destination directory and publish it without replacing existing paths. When a coverage file is requested it is published first. If a concurrent writer blocks the primary publication, the command reports the already published coverage path.
 
+`repack --depth n` rewrites the selected window at a shallower sample depth (1–8, must be below the source depth). The depth check only covers verified source pixels: the first verified sample that needs a dropped bit fails the command at its source coordinate and leaves no target file, while damaged or missing rows are reported separately as unverifiable pixels rather than counted as proof. Without `--fill` such holes block publication; with `--fill` the archive is written but the result stays `lossless-verified-only`, so keep the coverage sidecar to remember which values were provisional. A fully verified, in-range window is `lossless-certified` and reopens with identical sample bytes.
+
 ## Library contract
 
 - `encode` accepts any `SampleRows` implementation whose rows remain stable between reads. It writes to an empty `Write + Seek` object. `RowEncoder` accepts rows from a sequential source and publishes the header on successful finalization.
@@ -37,6 +39,7 @@ CLI exit 0 means complete, 2 means a partial or differing result, 1 means the op
 - `Archive::extract` accumulates a canvas, tracks each row's coverage, and returns all faults encountered in the selected bands. Resource errors end the call and leave the cumulative counters available on the open archive.
 - `CompareSink` consumes a reference P5 with either the full source extent or the selected window extent. It records differing pixels separately from unavailable regions and bounds the number of individual differences retained.
 - `PreparedRepack` uses the verified canvas as the sample source for a new band layout. Selecting explicit hole filling turns those samples into ordinary values in the new archive. Supply a coverage sidecar if later consumers need the original availability.
+- `RepackOptions::target_depth` publishes the selected window at a shallower depth than the source. Before any output is created, every *verified* sample is checked against the target mask. A verified sample whose real high bits do not fit fails the operation at the first affected source coordinate and writes no archive. Unavailable rows are not treated as evidence: `DepthFit` counts them separately as unverifiable pixels, so a provisional `--fill` value can never certify the copy as lossless. A clean window reports `lossless-certified`; a window with holes but no overflow reports `lossless-verified-only` and still requires `--fill` to publish. Samples are never rescaled or masked, so reopening a certified archive yields the identical sample values.
 
 ## Limits and instrumentation
 

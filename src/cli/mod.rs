@@ -26,6 +26,8 @@ Encoding options: --band-rows n, --codec adaptive|raw|zero-runs|xor-runs,
 Extraction options: --window x,y,w,h, --coverage <coverage.pgm>, --fill n, --metrics
   extract: --strict, --stream
   repack rejects holes unless --fill is supplied
+  repack --depth n publishes a shallower archive; a verified sample that loses
+  high bits fails before any output is written, while holes stay unverifiable
 Budget options: --max-input-bytes n, --max-plane-rows n, --max-row-packets n,
   --max-row-cache-bytes n, --max-stage-bytes n, --max-output-pixels n,
   --max-archive-bytes n, --max-directory-entries n, --max-band-bytes n

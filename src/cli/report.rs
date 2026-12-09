@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use bitcanopy::decode::AuditReport;
 use bitcanopy::directory::{Catalog, SlotStatus};
-use bitcanopy::raster::DeliveryStats;
+use bitcanopy::raster::{DeliveryStats, DepthFit};
 use bitcanopy::{EncodeReport, Fault, Metrics, Rect, Stage};
 
 pub(super) fn catalog(
@@ -99,6 +99,35 @@ pub(super) fn delivered(delivery: DeliveryStats) -> Result<(), Fault> {
         "verified_rows={} filled_rows={} pixel_bytes={} coverage_bytes={}",
         delivery.verified_rows, delivery.filled_rows, delivery.pixel_bytes, delivery.coverage_bytes,
     ).map_err(fault)
+}
+
+pub(super) fn depth_fit(fit: Option<&DepthFit>) -> Result<(), Fault> {
+    let Some(fit) = fit else {
+        return Ok(());
+    };
+    let out = io::stdout();
+    let mut writer = out.lock();
+    writeln!(
+        writer,
+        "depth_fit source_depth={} target_depth={} overflow_pixels={} unverifiable_pixels={}",
+        fit.source_depth, fit.target_depth, fit.overflow_pixels, fit.unverifiable_pixels,
+    ).map_err(fault)?;
+    if fit.is_certified() {
+        writeln!(writer, "depth_fit_status=lossless-certified").map_err(fault)?;
+    } else if fit.is_lossless() {
+        let (x, y) = fit.first_unverifiable.expect("unverifiable pixels have a first coordinate");
+        writeln!(
+            writer,
+            "depth_fit_status=lossless-verified-only first_unverifiable_x={x} first_unverifiable_y={y}"
+        ).map_err(fault)?;
+    } else {
+        let (x, y) = fit.first_overflow.expect("overflow pixels have a first coordinate");
+        writeln!(
+            writer,
+            "depth_fit_status=overflow first_overflow_x={x} first_overflow_y={y}"
+        ).map_err(fault)?;
+    }
+    writer.flush().map_err(fault)
 }
 
 pub(super) fn help(usage: &str) -> Result<(), Fault> {

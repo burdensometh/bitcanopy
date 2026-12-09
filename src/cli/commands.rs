@@ -47,8 +47,8 @@ pub(super) fn execute(command: Command) -> Result<bool, Failure> {
         Command::Compare { source, reference, reading, max_diffs } => {
             compare(&source, &reference, reading, max_diffs)?
         }
-        Command::Repack { source, destination, export, encoding } => {
-            repack(&source, &destination, export, encoding)?
+        Command::Repack { source, destination, export, encoding, depth } => {
+            repack(&source, &destination, export, encoding, depth)?
         }
     };
     Ok(complete)
@@ -183,7 +183,7 @@ fn stream_output(
     Ok(clean)
 }
 
-fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding) -> Result<bool, Fault> {
+fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding, depth: Option<u8>) -> Result<bool, Fault> {
     let mut archive = read_archive(source, &export.reading)?;
     let policy = if export.fill.is_some() {
         RecoveryPolicy::FillHoles
@@ -195,11 +195,13 @@ fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding)
         fill: export.fill.unwrap_or(0),
         policy,
         encode: encoding.options,
+        target_depth: depth,
     };
     let result = PreparedRepack::read(&mut archive, options);
     let repack = finish_read(&archive, export.reading.metrics, result)?;
     let clean = repack.audit().is_clean();
     report::audit(repack.audit(), false)?;
+    report::depth_fit(repack.depth_fit())?;
     if !repack.can_publish() {
         return Ok(false);
     }
