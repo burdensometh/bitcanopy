@@ -76,7 +76,7 @@ pub struct CompareSink<R> {
 impl<R: BufRead> CompareSink<R> {
     pub fn open(
         reference: R,
-        geometry: Geometry,
+        geometry: &Geometry,
         window: Rect,
         max_details: usize,
         limits: Limits,

@@ -1,7 +1,8 @@
 use std::io::{Read, Seek};
 
 use crate::format::{
-    BandGeometry, BandRange, Entry, ErrorKind, Fault, Geometry, Header, Rect, Stage,
+    fixed_geometry, parse_wire, slot_identity, variable_geometry, BandGeometry, BandRange, Entry,
+    ErrorKind, Fault, Geometry, Header, Rect, SlotEntry, Stage,
     BAND_HEADER_BYTES, DIRECTORY_ENTRY_BYTES, HEADER_BYTES, PLANE_DESCRIPTOR_BYTES,
 };
 use crate::meter::{InputKind, Meter};
@@ -52,16 +53,37 @@ impl Catalog {
     pub(crate) fn read<R: Read + Seek>(source: &mut Source<R>, meter: &Meter) -> Result<Self, Fault> {
         let mut bytes = [0; HEADER_BYTES];
         source.read_at(0, &mut bytes, meter, InputKind::Header, Stage::Header)?;
-        let header = Header::parse(&bytes)?;
+        let wire = parse_wire(&bytes)?;
         let source_length = source.len();
-        let count = header.geometry.band_count();
+        let count = wire.band_count;
         meter.limits().check_directory(count)?;
+
+        // First pass: every slot's spatial identity is read without a checksum so a
+        // damaged entry still identifies the row interval it owns.
+        let mut raw_slots = Vec::new();
+        raw_slots.try_reserve_exact(count as usize).map_err(|_| {
+            Fault::allocation(Stage::Directory, count as usize * std::mem::size_of::<RawSlot>())
+        })?;
+        for ordinal in 0..count {
+            raw_slots.push(read_raw_slot(source, meter, ordinal)?);
+        }
+        let identities: Vec<SlotEntry> = raw_slots.iter().map(|slot| slot.identity).collect();
+        let geometry = if wire.variable() {
+            variable_geometry(&wire, &identities)?
+        } else {
+            fixed_geometry(&wire)?
+        };
+        let header = Header::from_wire(wire, geometry)?;
+
+        // Second pass: validate each slot against the assembled geometry.
         let mut slots = Vec::new();
         slots.try_reserve_exact(count as usize).map_err(|_| {
             Fault::allocation(Stage::Directory, count as usize * std::mem::size_of::<DirectorySlot>())
         })?;
-        for ordinal in 0..count {
-            slots.push(read_slot(source, meter, header, ordinal)?);
+        for raw in raw_slots {
+            let band = header.geometry.band(raw.identity.ordinal)
+                .expect("geometry covers every directory ordinal");
+            slots.push(validate_slot(source, &header, raw, band)?);
         }
         let layout = Layout::from_entries(
             slots.iter().filter_map(DirectorySlot::entry),
@@ -77,8 +99,8 @@ impl Catalog {
         Ok(Self { header, slots, spans, gaps, coverage, source_length })
     }
 
-    pub fn geometry(&self) -> Geometry {
-        self.header.geometry
+    pub fn geometry(&self) -> &Geometry {
+        &self.header.geometry
     }
 
     pub fn directory_size(&self) -> u64 {
@@ -137,27 +159,41 @@ impl Catalog {
     }
 }
 
-fn read_slot<R: Read + Seek>(
-    source: &mut Source<R>,
-    meter: &Meter,
-    header: Header,
-    ordinal: u32,
-) -> Result<DirectorySlot, Fault> {
-    let band = header.geometry.band(ordinal).expect("ordinal is generated from geometry");
-    let position = header.entry_position(ordinal).expect("ordinal is generated from geometry");
-    let mut bytes = [0; DIRECTORY_ENTRY_BYTES];
-    let result = source.read_at(position, &mut bytes, meter, InputKind::Directory, Stage::Directory)
-        .and_then(|()| Entry::parse(&bytes, position, band))
-        .and_then(|entry| verify_span(entry, header, source.len(), position));
-    let status = match result {
-        Ok(entry) => SlotStatus::Addressable(entry),
-        Err(fault) if fault.terminal_for_band() => return Err(fault.in_band(ordinal)),
-        Err(fault) => SlotStatus::Unavailable(fault.in_band(ordinal)),
-    };
-    Ok(DirectorySlot { band, directory_offset: position, status })
+struct RawSlot {
+    identity: SlotEntry,
+    position: u64,
+    bytes: [u8; DIRECTORY_ENTRY_BYTES],
 }
 
-fn verify_span(entry: Entry, header: Header, file_length: u64, position: u64) -> Result<Entry, Fault> {
+fn read_raw_slot<R: Read + Seek>(
+    source: &mut Source<R>,
+    meter: &Meter,
+    ordinal: u32,
+) -> Result<RawSlot, Fault> {
+    let position = HEADER_BYTES as u64 + u64::from(ordinal) * DIRECTORY_ENTRY_BYTES as u64;
+    let mut bytes = [0; DIRECTORY_ENTRY_BYTES];
+    source.read_at(position, &mut bytes, meter, InputKind::Directory, Stage::Directory)?;
+    let identity = slot_identity(&bytes, ordinal);
+    Ok(RawSlot { identity, position, bytes })
+}
+
+fn validate_slot<R: Read + Seek>(
+    source: &mut Source<R>,
+    header: &Header,
+    raw: RawSlot,
+    band: BandGeometry,
+) -> Result<DirectorySlot, Fault> {
+    let result = Entry::parse(&raw.bytes, raw.position, band)
+        .and_then(|entry| verify_span(entry, header, source.len(), raw.position));
+    let status = match result {
+        Ok(entry) => SlotStatus::Addressable(entry),
+        Err(fault) if fault.terminal_for_band() => return Err(fault.in_band(band.ordinal)),
+        Err(fault) => SlotStatus::Unavailable(fault.in_band(band.ordinal)),
+    };
+    Ok(DirectorySlot { band, directory_offset: raw.position, status })
+}
+
+fn verify_span(entry: Entry, header: &Header, file_length: u64, position: u64) -> Result<Entry, Fault> {
     let complaint = |kind, message| {
         Fault::new(kind, Stage::Directory, message).at(position + 8).in_band(entry.band.ordinal)
     };

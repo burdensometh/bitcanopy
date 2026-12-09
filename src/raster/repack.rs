@@ -1,17 +1,18 @@
 use std::io::{Read, Seek, Write};
 
 use crate::decode::{Archive, AuditReport};
-use crate::encode::{encode, EncodeOptions, EncodeReport};
+use crate::encode::{encode, encode_variable, EncodeOptions, EncodeReport};
 use crate::format::{Fault, Geometry, Rect};
 
 use super::{Canvas, Recovered, RecoveryPolicy};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct RepackOptions {
     pub window: Option<Rect>,
     pub fill: u8,
     pub policy: RecoveryPolicy,
     pub encode: EncodeOptions,
+    pub band_heights: Option<Vec<u16>>,
 }
 
 impl Default for RepackOptions {
@@ -21,6 +22,7 @@ impl Default for RepackOptions {
             fill: 0,
             policy: RecoveryPolicy::RequireComplete,
             encode: EncodeOptions::default(),
+            band_heights: None,
         }
     }
 }
@@ -50,7 +52,11 @@ impl PreparedRepack {
 
     pub fn output_geometry(&self) -> Result<Geometry, Fault> {
         let bounds = self.source.image.window();
-        Geometry::new(bounds.width(), bounds.height(), self.source.audit.geometry.depth(), self.options.encode.band_rows)
+        let depth = self.source.audit.geometry.depth();
+        match &self.options.band_heights {
+            Some(heights) => Geometry::from_heights(bounds.width(), bounds.height(), depth, heights),
+            None => Geometry::new(bounds.width(), bounds.height(), depth, self.options.encode.band_rows),
+        }
     }
 
     pub fn can_publish(&self) -> bool {
@@ -61,7 +67,10 @@ impl PreparedRepack {
         if self.options.policy == RecoveryPolicy::RequireComplete {
             self.source.image.require_complete()?;
         }
-        encode(&self.source.image, output, self.options.encode)
+        match &self.options.band_heights {
+            Some(heights) => encode_variable(&self.source.image, output, self.options.encode, heights),
+            None => encode(&self.source.image, output, self.options.encode),
+        }
     }
 
     pub fn into_recovered(self) -> Recovered {

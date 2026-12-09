@@ -50,7 +50,28 @@ pub fn encode<S: SampleRows, W: Write + Seek>(
     options: EncodeOptions,
 ) -> Result<EncodeReport, Fault> {
     let geometry = source.geometry(options.band_rows)?;
-    let mut archive = ArchiveWriter::new(destination, geometry, options)?;
+    encode_geometry(source, destination, options, geometry)
+}
+
+/// Encode with an explicit per-band row layout. Every height is between 1 and the
+/// 1024-row write ceiling and the heights must partition the source raster.
+pub fn encode_variable<S: SampleRows, W: Write + Seek>(
+    source: &S,
+    destination: &mut W,
+    options: EncodeOptions,
+    band_heights: &[u16],
+) -> Result<EncodeReport, Fault> {
+    let geometry = Geometry::from_heights(source.width(), source.height(), source.depth(), band_heights)?;
+    encode_geometry(source, destination, options, geometry)
+}
+
+fn encode_geometry<S: SampleRows, W: Write + Seek>(
+    source: &S,
+    destination: &mut W,
+    options: EncodeOptions,
+    geometry: Geometry,
+) -> Result<EncodeReport, Fault> {
+    let mut archive = ArchiveWriter::new(destination, &geometry, options)?;
     let band_count = geometry.band_count();
     for physical in 0..band_count {
         let ordinal = options.band_order.ordinal(physical, band_count);
@@ -71,8 +92,8 @@ pub(super) struct ArchiveWriter<'a, W> {
 }
 
 impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
-    pub(super) fn new(writer: &'a mut W, geometry: Geometry, options: EncodeOptions) -> Result<Self, Fault> {
-        let header = Header::new(geometry);
+    pub(super) fn new(writer: &'a mut W, geometry: &Geometry, options: EncodeOptions) -> Result<Self, Fault> {
+        let header = Header::new(geometry.clone());
         let band_count = geometry.band_count();
         options.limits.check_directory(band_count)?;
         options.limits.check_archive(header.payload_start())?;
@@ -82,7 +103,7 @@ impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
         })?;
         let storage = Destination::prepare(writer, header)?;
         Ok(Self {
-            geometry,
+            geometry: geometry.clone(),
             options,
             storage,
             bands,
@@ -103,7 +124,7 @@ impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
             Fault::limit("encode-input-stage-bytes", stage_bytes, options.limits.max_stage_bytes).in_band(band.ordinal)
         })?;
         let limits = Limits { max_stage_bytes, ..options.limits };
-        let built = build(source, self.geometry, band, options.compression, options.plane_order, limits)?;
+        let built = build(source, &self.geometry, band, options.compression, options.plane_order, limits)?;
         let entry = Entry {
             band,
             offset: self.storage.end,

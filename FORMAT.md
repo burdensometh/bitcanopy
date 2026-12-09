@@ -7,19 +7,31 @@ Integers are unsigned little endian. Checksums are CRC-32/ISO-HDLC over the indi
 | Offset | Size | Field |
 | ---: | ---: | --- |
 | 0 | 8 | ASCII BITCNPY followed by LF |
-| 8 | 2 | Version, 1 |
+| 8 | 2 | Version, 1 or 2 |
 | 10 | 2 | Header length, 48 |
 | 12 | 4 | Width |
 | 16 | 4 | Height |
-| 20 | 2 | Nominal rows per band |
+| 20 | 2 | Nominal rows per band; zero in a version 2 variable archive |
 | 22 | 1 | Depth |
 | 23 | 1 | Reserved, zero |
-| 24 | 4 | Band count, ceiling(height / nominal rows) |
+| 24 | 4 | Band count, ceiling(height / nominal rows) for version 1 |
 | 28 | 8 | Directory start, 48 |
 | 36 | 8 | Directory byte length, band count × 40 |
 | 44 | 4 | Checksum over preceding 44 bytes |
 
-Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 and 1,024 rows. The last band may be smaller.
+Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 and 1,024 rows for version 1. The last band may be smaller.
+
+### Version 2 variable band heights
+
+A version 2 header records a zero nominal band height and mixes bands of different
+heights in one archive. The concrete first-y and row count of every band are carried
+by its directory slot (and repeated in the band prefix); the header itself stores no
+per-band table. The slot extents must partition the full raster contiguously in
+ordinal order: band zero starts at y=0, each later band starts at the previous
+band's end, and the final band ends at the header height. Every band owns between 1
+and 1,024 rows; that range is the write-time band-height ceiling. A version 1
+header always carries a non-zero nominal height, so fixed-height archives open
+unchanged, and a version 2 header must use the zero marker.
 
 ## Directory slot (40 bytes)
 
@@ -36,6 +48,12 @@ Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 
 | 36 | 4 | Checksum over preceding 36 bytes |
 
 Directory entries appear at their ordinal regardless of physical band order. Entries must point into the payload after the fixed directory. Entries in an overlapping group have ambiguous ownership and are unavailable. The reader continues with other entries. Archive and band length are subject to decoder limits.
+
+The first-y, row-count and ordinal fields are read before the slot checksum is
+verified. A damaged slot therefore still reveals the row interval it owns: that
+interval is reported unavailable while bands outside it keep decoding. When the
+stored ordinal disagrees with the slot's physical position, the physical position
+is used so every slot keeps a unique ordinal for this fallback identity.
 
 ## Band prefix and plane table
 

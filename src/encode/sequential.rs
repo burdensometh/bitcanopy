@@ -42,12 +42,37 @@ impl<'a, W: Seek + Write> RowEncoder<'a, W> {
         options: EncodeOptions,
         input_bytes: u64,
     ) -> Result<Self, Fault> {
+        let geometry = Geometry::new(width, height, depth, options.band_rows)?;
+        Self::with_geometry(destination, geometry, options, input_bytes)
+    }
+
+    /// Sequential encoder for a variable-height layout. Each supplied height is a
+    /// write ceiling target and the sequence must partition the full raster.
+    pub fn new_variable(
+        destination: &'a mut W,
+        width: u32,
+        height: u32,
+        depth: u8,
+        band_heights: &[u16],
+        options: EncodeOptions,
+        input_bytes: u64,
+    ) -> Result<Self, Fault> {
+        let geometry = Geometry::from_heights(width, height, depth, band_heights)?;
+        Self::with_geometry(destination, geometry, options, input_bytes)
+    }
+
+    fn with_geometry(
+        destination: &'a mut W,
+        geometry: Geometry,
+        options: EncodeOptions,
+        input_bytes: u64,
+    ) -> Result<Self, Fault> {
         if options.band_order != LayoutOrder::Forward {
             return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Encode, "sequential sources require forward band order"));
         }
-        let geometry = Geometry::new(width, height, depth, options.band_rows)?;
         options.limits.check_output(geometry.pixels())?;
-        let capacity = u64::from(width) * u64::from(height.min(u32::from(options.band_rows)));
+        let first_band = geometry.band(0).expect("a geometry always has at least one band");
+        let capacity = u64::from(geometry.width()) * u64::from(first_band.rows);
         let requested = capacity.saturating_add(input_bytes);
         if requested > options.limits.max_stage_bytes {
             return Err(Fault::limit("encode-input-stage-bytes", requested, options.limits.max_stage_bytes));
@@ -55,7 +80,7 @@ impl<'a, W: Seek + Write> RowEncoder<'a, W> {
         let mut samples = Vec::new();
         samples.try_reserve_exact(capacity as usize).map_err(|_| Fault::allocation(Stage::Encode, capacity as usize))?;
         let scratch = samples.capacity() as u64 + input_bytes;
-        let archive = ArchiveWriter::new(destination, geometry, options)?;
+        let archive = ArchiveWriter::new(destination, &geometry, options)?;
         Ok(Self {
             archive,
             geometry,
@@ -67,8 +92,8 @@ impl<'a, W: Seek + Write> RowEncoder<'a, W> {
         })
     }
 
-    pub fn geometry(&self) -> Geometry {
-        self.geometry
+    pub fn geometry(&self) -> &Geometry {
+        &self.geometry
     }
 
     pub fn progress(&self) -> RowProgress {
@@ -121,7 +146,7 @@ impl<'a, W: Seek + Write> RowEncoder<'a, W> {
     }
 
     fn flush_band(&mut self, band: BandGeometry) -> Result<(), Fault> {
-        let view = BandInput { geometry: self.geometry, band, rows: &self.samples };
+        let view = BandInput { geometry: &self.geometry, band, rows: &self.samples };
         self.archive.write_band(&view, band, self.scratch)?;
         self.samples.clear();
         self.band_ordinal += 1;
@@ -134,7 +159,7 @@ impl<'a, W: Seek + Write> RowEncoder<'a, W> {
 }
 
 struct BandInput<'a> {
-    geometry: Geometry,
+    geometry: &'a Geometry,
     band: BandGeometry,
     rows: &'a [u8],
 }

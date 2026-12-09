@@ -3,30 +3,20 @@ use super::{ErrorKind, Fault, Stage};
 pub const MAX_AXIS: u32 = 65_535;
 pub const MAX_BAND_ROWS: u16 = 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Geometry {
     width: u32,
     height: u32,
     depth: u8,
+    /// Nominal band height for a fixed-height layout, or zero for a variable layout.
     band_rows: u16,
+    /// Per-band row counts in ordinal order; absent when the layout is fixed height.
+    band_heights: Option<Vec<u16>>,
 }
 
 impl Geometry {
     pub fn new(width: u32, height: u32, depth: u8, band_rows: u16) -> Result<Self, Fault> {
-        if !(1..=MAX_AXIS).contains(&width) || !(1..=MAX_AXIS).contains(&height) {
-            return Err(Fault::new(
-                ErrorKind::Dimensions,
-                Stage::Header,
-                "width and height must be between 1 and 65535",
-            ));
-        }
-        if !(1..=8).contains(&depth) {
-            return Err(Fault::new(
-                ErrorKind::Dimensions,
-                Stage::Header,
-                "sample depth must be between 1 and 8",
-            ));
-        }
+        validate_axes(width, height, depth)?;
         if !(1..=MAX_BAND_ROWS).contains(&band_rows) {
             return Err(Fault::new(
                 ErrorKind::Dimensions,
@@ -34,66 +24,164 @@ impl Geometry {
                 "band height must be between 1 and 1024",
             ));
         }
-        Ok(Self { width, height, depth, band_rows })
+        Ok(Self { width, height, depth, band_rows, band_heights: None })
     }
 
-    pub const fn width(self) -> u32 {
+    /// Build a variable-height layout. Every band owns between 1 and 1024 rows and the
+    /// supplied heights must partition the full raster height without gaps or overlap.
+    pub fn from_heights(width: u32, height: u32, depth: u8, heights: &[u16]) -> Result<Self, Fault> {
+        validate_axes(width, height, depth)?;
+        if heights.is_empty() {
+            return Err(Fault::new(
+                ErrorKind::Dimensions,
+                Stage::Header,
+                "variable layout requires at least one band",
+            ));
+        }
+        let mut total: u32 = 0;
+        for (ordinal, rows) in heights.iter().copied().enumerate() {
+            if !(1..=MAX_BAND_ROWS).contains(&rows) {
+                return Err(Fault::new(
+                    ErrorKind::Dimensions,
+                    Stage::Header,
+                    format!("band {ordinal} height must be between 1 and 1024"),
+                ));
+            }
+            total = total.checked_add(u32::from(rows)).ok_or_else(|| {
+                Fault::new(ErrorKind::Overflow, Stage::Header, "band heights overflow the address space")
+            })?;
+        }
+        if total != height {
+            return Err(Fault::new(
+                ErrorKind::Dimensions,
+                Stage::Header,
+                format!("band heights cover {total} rows but the raster is {height} rows tall"),
+            ));
+        }
+        u32::try_from(heights.len()).map_err(|_| {
+            Fault::new(ErrorKind::Overflow, Stage::Header, "the band count exceeds the address space")
+        })?;
+        Ok(Self {
+            width,
+            height,
+            depth,
+            band_rows: 0,
+            band_heights: Some(heights.to_vec()),
+        })
+    }
+
+    pub fn width(&self) -> u32 {
         self.width
     }
 
-    pub const fn height(self) -> u32 {
+    pub fn height(&self) -> u32 {
         self.height
     }
 
-    pub const fn depth(self) -> u8 {
+    pub fn depth(&self) -> u8 {
         self.depth
     }
 
-    pub const fn band_rows(self) -> u16 {
+    /// Nominal rows per band. Zero identifies a variable-height layout; use
+    /// [`Geometry::variable`] and [`Geometry::band_height`] for those.
+    pub fn band_rows(&self) -> u16 {
         self.band_rows
     }
 
-    pub fn band_count(self) -> u32 {
-        self.height.div_ceil(u32::from(self.band_rows))
+    pub fn variable(&self) -> bool {
+        self.band_heights.is_some()
     }
 
-    pub fn stride(self) -> usize {
+    pub fn band_height(&self, ordinal: u32) -> Option<u16> {
+        match &self.band_heights {
+            Some(heights) => heights.get(ordinal as usize).copied(),
+            None if ordinal < self.band_count() => {
+                let y = ordinal * u32::from(self.band_rows);
+                Some((self.height - y).min(u32::from(self.band_rows)) as u16)
+            }
+            None => None,
+        }
+    }
+
+    pub fn band_heights(&self) -> Option<Vec<u16>> {
+        self.band_heights.clone()
+    }
+
+    pub fn band_count(&self) -> u32 {
+        match &self.band_heights {
+            Some(heights) => heights.len() as u32,
+            None => self.height.div_ceil(u32::from(self.band_rows)),
+        }
+    }
+
+    pub fn stride(&self) -> usize {
         self.width.div_ceil(8) as usize
     }
 
-    pub fn sample_mask(self) -> u8 {
+    pub fn sample_mask(&self) -> u8 {
         sample_mask(self.depth)
     }
 
-    pub fn padding_mask(self) -> u8 {
+    pub fn padding_mask(&self) -> u8 {
         let bits = self.width % 8;
         if bits == 0 { 0 } else { (1u8 << (8 - bits)) - 1 }
     }
 
-    pub fn pixels(self) -> u64 {
+    pub fn pixels(&self) -> u64 {
         u64::from(self.width) * u64::from(self.height)
     }
 
-    pub fn full_rect(self) -> Rect {
+    pub fn full_rect(&self) -> Rect {
         Rect { x: 0, y: 0, width: self.width, height: self.height }
     }
 
-    pub fn band(self, ordinal: u32) -> Option<BandGeometry> {
+    pub fn band(&self, ordinal: u32) -> Option<BandGeometry> {
         if ordinal >= self.band_count() {
             return None;
         }
-        let y = ordinal * u32::from(self.band_rows);
-        let rows = (self.height - y).min(u32::from(self.band_rows));
-        Some(BandGeometry { ordinal, y, rows: rows as u16 })
+        match &self.band_heights {
+            Some(heights) => {
+                let y = heights[..ordinal as usize].iter().map(|rows| u32::from(*rows)).sum();
+                Some(BandGeometry { ordinal, y, rows: heights[ordinal as usize] })
+            }
+            None => {
+                let y = ordinal * u32::from(self.band_rows);
+                let rows = (self.height - y).min(u32::from(self.band_rows));
+                Some(BandGeometry { ordinal, y, rows: rows as u16 })
+            }
+        }
     }
 
-    pub fn bands_for(self, rect: Rect) -> Result<BandRange, Fault> {
+    pub fn bands_for(&self, rect: Rect) -> Result<BandRange, Fault> {
         self.validate_rect(rect)?;
-        let band_rows = u32::from(self.band_rows);
-        Ok(BandRange { start: rect.y / band_rows, end: (rect.bottom() - 1) / band_rows + 1 })
+        let start = self.band_owning(rect.y)?;
+        let end = self.band_owning(rect.bottom() - 1)? + 1;
+        Ok(BandRange { start, end })
     }
 
-    pub fn validate_rect(self, rect: Rect) -> Result<(), Fault> {
+    /// Ordinal of the band whose vertical extent contains logical row `y`.
+    fn band_owning(&self, y: u32) -> Result<u32, Fault> {
+        match &self.band_heights {
+            Some(heights) => {
+                let mut cursor = 0u32;
+                for (ordinal, rows) in heights.iter().enumerate() {
+                    let next = cursor + u32::from(*rows);
+                    if y < next {
+                        return Ok(ordinal as u32);
+                    }
+                    cursor = next;
+                }
+                Err(Fault::new(
+                    ErrorKind::Bounds,
+                    Stage::Assemble,
+                    format!("row {y} is outside the declared band extents"),
+                ))
+            }
+            None => Ok(y / u32::from(self.band_rows)),
+        }
+    }
+
+    pub fn validate_rect(&self, rect: Rect) -> Result<(), Fault> {
         if rect.right() > self.width || rect.bottom() > self.height {
             return Err(Fault::new(
                 ErrorKind::Bounds,
@@ -103,6 +191,24 @@ impl Geometry {
         }
         Ok(())
     }
+}
+
+fn validate_axes(width: u32, height: u32, depth: u8) -> Result<(), Fault> {
+    if !(1..=MAX_AXIS).contains(&width) || !(1..=MAX_AXIS).contains(&height) {
+        return Err(Fault::new(
+            ErrorKind::Dimensions,
+            Stage::Header,
+            "width and height must be between 1 and 65535",
+        ));
+    }
+    if !(1..=8).contains(&depth) {
+        return Err(Fault::new(
+            ErrorKind::Dimensions,
+            Stage::Header,
+            "sample depth must be between 1 and 8",
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn sample_mask(depth: u8) -> u8 {

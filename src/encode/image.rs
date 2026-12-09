@@ -29,6 +29,35 @@ pub fn encode_pgm<R: BufRead, W: Write + Seek>(
     rows.finish()
 }
 
+pub fn encode_pgm_variable<R: BufRead, W: Write + Seek>(
+    source: R,
+    destination: &mut W,
+    options: EncodeOptions,
+    band_heights: &[u16],
+) -> Result<EncodeReport, Fault> {
+    let mut input = PgmReader::open(source)?;
+    let header = input.header();
+    let width = header.width;
+    let height = header.height;
+    let depth = header.depth();
+    Geometry::from_heights(width, height, depth, band_heights)?;
+    let mut rows = RowEncoder::new_variable(
+        destination,
+        width,
+        height,
+        depth,
+        band_heights,
+        options,
+        u64::from(width),
+    )?;
+    let mut buffer = row_buffer(width)?;
+    while input.next_row(&mut buffer)? {
+        rows.push(&buffer)?;
+    }
+    input.finish()?;
+    rows.finish()
+}
+
 pub fn encode_pgm_masks<R: BufRead, W: Write + Seek>(
     masks: Vec<R>,
     destination: &mut W,
@@ -53,6 +82,36 @@ pub fn encode_pgm_masks<R: BufRead, W: Write + Seek>(
     let mut target = row_buffer(geometry.width())?;
     let mut source = row_buffer(geometry.width())?;
     for y in 0..geometry.height() {
+        layers.assemble(y, &mut source, &mut target)?;
+        rows.push(&target)?;
+    }
+    layers.finish()?;
+    rows.finish()
+}
+
+pub fn encode_pgm_masks_variable<R: BufRead, W: Write + Seek>(
+    masks: Vec<R>,
+    destination: &mut W,
+    options: EncodeOptions,
+    band_heights: &[u16],
+) -> Result<EncodeReport, Fault> {
+    let mut layers = MaskReaders::open(masks)?;
+    let width = layers.width;
+    let height = layers.height;
+    let depth = layers.readers.len() as u8;
+    Geometry::from_heights(width, height, depth, band_heights)?;
+    let mut rows = RowEncoder::new_variable(
+        destination,
+        width,
+        height,
+        depth,
+        band_heights,
+        options,
+        u64::from(width) * 2,
+    )?;
+    let mut target = row_buffer(width)?;
+    let mut source = row_buffer(width)?;
+    for y in 0..height {
         layers.assemble(y, &mut source, &mut target)?;
         rows.push(&target)?;
     }

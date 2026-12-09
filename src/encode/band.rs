@@ -45,7 +45,7 @@ struct Plan {
 
 pub(super) fn build<S: SampleRows>(
     source: &S,
-    geometry: Geometry,
+    geometry: &Geometry,
     band: BandGeometry,
     compression: Compression,
     order: LayoutOrder,
@@ -116,7 +116,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn new(geometry: Geometry, limits: Limits) -> Result<Self, Fault> {
+    fn new(geometry: &Geometry, limits: Limits) -> Result<Self, Fault> {
         let stride = geometry.stride();
         check_staging(stride as u64 * 3, limits)?;
         let packed = zero_row(stride)?;
@@ -155,7 +155,7 @@ fn allocated(bytes: usize) -> Result<Vec<u8>, Fault> {
 
 fn sample<S: SampleRows>(
     source: &S,
-    geometry: Geometry,
+    geometry: &Geometry,
     y: u32,
     bit: u8,
     scratch: &mut Scratch,
@@ -178,7 +178,7 @@ fn sample<S: SampleRows>(
 
 fn estimate<S: SampleRows>(
     source: &S,
-    geometry: Geometry,
+    geometry: &Geometry,
     band: BandGeometry,
     bit: u8,
     compression: Compression,
@@ -214,7 +214,7 @@ fn estimate<S: SampleRows>(
 
 fn write_plane<S: SampleRows>(
     source: &S,
-    geometry: Geometry,
+    geometry: &Geometry,
     band: BandGeometry,
     plan: Plan,
     scratch: &mut Scratch,

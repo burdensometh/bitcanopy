@@ -3,7 +3,8 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 use bitcanopy::decode::AuditReport;
-use bitcanopy::encode::{encode_pgm, encode_pgm_masks};
+use bitcanopy::encode::{encode_pgm, encode_pgm_masks, encode_pgm_masks_variable, encode_pgm_variable};
+use bitcanopy::encode_variable;
 use bitcanopy::raster::{
     compose_masks, load_pgm, write_coverage_pgm, write_pgm, DeliveryStats, PgmSink,
     CompareSink, PreparedRepack, RecoveryPolicy, RepackOptions, SampleRows,
@@ -72,7 +73,10 @@ fn read_masks(paths: &[PathBuf], limits: Limits) -> Result<Vec<bitcanopy::Raster
 
 fn pack<S: SampleRows>(path: &Path, image: &S, settings: Encoding) -> Result<(), Fault> {
     let mut output = OutputFiles::new(path, None)?;
-    let encoded = encode(image, output.primary(), settings.options)?;
+    let encoded = match &settings.band_heights {
+        Some(heights) => encode_variable(image, output.primary(), settings.options, heights)?,
+        None => encode(image, output.primary(), settings.options)?,
+    };
     output.publish()?;
     report::encoded(&encoded, settings.details)
 }
@@ -84,7 +88,14 @@ fn pack_stream(path: &Path, sources: &[PathBuf], settings: Encoding, masks: bool
         inputs.push(BufReader::new(file));
     }
     let mut output = OutputFiles::new(path, None)?;
-    let encoded = if masks {
+    let encoded = if let Some(heights) = &settings.band_heights {
+        if masks {
+            encode_pgm_masks_variable(inputs, output.primary(), settings.options, heights)?
+        } else {
+            let source = inputs.pop().expect("pack command has one source");
+            encode_pgm_variable(source, output.primary(), settings.options, heights)?
+        }
+    } else if masks {
         encode_pgm_masks(inputs, output.primary(), settings.options)?
     } else {
         let source = inputs.pop().expect("pack command has one source");
@@ -116,7 +127,7 @@ fn audit(source: &Path, options: Reading, ordinal: Option<u32>, planes: bool) ->
             let band = event.band();
             let geometry = archive.geometry();
             let window = Rect::new(0, band.y, geometry.width(), u32::from(band.rows))?;
-            Ok(AuditReport { geometry, window, events: vec![event] })
+            Ok(AuditReport { geometry: geometry.clone(), window, events: vec![event] })
         })
     } else {
         let rect = selection(&archive, options.window);
@@ -195,6 +206,7 @@ fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding)
         fill: export.fill.unwrap_or(0),
         policy,
         encode: encoding.options,
+        band_heights: encoding.band_heights,
     };
     let result = PreparedRepack::read(&mut archive, options);
     let repack = finish_read(&archive, export.reading.metrics, result)?;
@@ -217,7 +229,7 @@ fn compare(source: &Path, reference: &Path, reading: Reading, max_diffs: usize) 
     let mut archive = read_archive(source, &reading)?;
     let window = selection(&archive, reading.window);
     let original = BufReader::new(files::open(reference, Stage::SourceRaster)?);
-    let mut sink = CompareSink::open(original, archive.geometry(), window, max_diffs, reading.limits)?;
+    let mut sink = CompareSink::open(original, &archive.geometry(), window, max_diffs, reading.limits)?;
     let result = archive.visit_window(window, &mut sink);
     let audit = finish_read(&archive, reading.metrics, result)?;
     let checks = sink.finish()?;

@@ -12,6 +12,7 @@ type Result<T> = std::result::Result<T, Failure>;
 const SWITCHES: &[&str] = &["details", "layout", "metrics", "planes", "stream", "strict"];
 const VALUES: &[&str] = &[
     "band",
+    "band-heights",
     "band-order",
     "band-rows",
     "codec",
@@ -79,6 +80,7 @@ pub(super) struct Encoding {
     pub(super) options: EncodeOptions,
     pub(super) details: bool,
     pub(super) stream: bool,
+    pub(super) band_heights: Option<Vec<u16>>,
 }
 
 pub(super) struct Reading {
@@ -240,7 +242,14 @@ impl Args {
 
     fn encode(&mut self, limits: Limits) -> Result<Encoding> {
         let mut options = EncodeOptions { limits, ..EncodeOptions::default() };
+        let band_heights = match self.text("band-heights")? {
+            Some(text) => Some(parse_band_heights(&text)?),
+            None => None,
+        };
         if let Some(value) = self.number("band-rows")? {
+            if band_heights.is_some() {
+                return Err(Failure::usage("--band-rows and --band-heights are mutually exclusive"));
+            }
             options.band_rows = value;
         }
         if let Some(codec) = self.text("codec")? {
@@ -254,7 +263,7 @@ impl Args {
         }
         options.band_order = self.order("band-order")?;
         options.plane_order = self.order("plane-order")?;
-        Ok(Encoding { options, details: self.switch("details"), stream: false })
+        Ok(Encoding { options, details: self.switch("details"), stream: false, band_heights })
     }
 
     fn order(&mut self, flag: &str) -> Result<LayoutOrder> {
@@ -303,4 +312,21 @@ fn window(text: &str) -> Result<Rect> {
     }
     let rect = Rect::new(x, y, width, height)?;
     Ok(rect)
+}
+
+fn parse_band_heights(text: &str) -> Result<Vec<u16>> {
+    let mut heights = Vec::new();
+    for piece in text.split(',') {
+        let rows = piece.parse::<u16>().map_err(|_| {
+            Failure::usage("band heights must be a comma-separated list of 1..=1024 row counts")
+        })?;
+        if !(1..=1024).contains(&rows) {
+            return Err(Failure::usage("each band height must be between 1 and 1024 rows"));
+        }
+        heights.push(rows);
+    }
+    if heights.is_empty() {
+        return Err(Failure::usage("--band-heights requires at least one band"));
+    }
+    Ok(heights)
 }

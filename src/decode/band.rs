@@ -27,7 +27,7 @@ impl<'a> DecodedBand<'a> {
 pub(super) fn read_band<'a, R: Read + Seek>(
     source: &mut Source<R>,
     meter: &'a Meter,
-    geometry: Geometry,
+    geometry: &Geometry,
     entry: Entry,
     region: Option<Rect>,
 ) -> Result<DecodedBand<'a>, Fault> {
@@ -98,7 +98,7 @@ fn verify_band_checksum<R: Read + Seek>(
 fn read_plane_table<R: Read + Seek>(
     source: &mut Source<R>,
     meter: &Meter,
-    geometry: Geometry,
+    geometry: &Geometry,
     entry: Entry,
 ) -> Result<[Option<PlaneDescriptor>; 8], Fault> {
     let mut prefix = [0; BAND_HEADER_BYTES];
@@ -154,7 +154,7 @@ fn verify_disjoint(entry: Entry, planes: &[Option<PlaneDescriptor>; 8]) -> Resul
 fn read_plane<R: Read + Seek>(
     source: &mut Source<R>,
     meter: &Meter,
-    geometry: Geometry,
+    geometry: &Geometry,
     entry: Entry,
     plane: PlaneDescriptor,
     mut target: Option<&mut BandRaster<'_>>,

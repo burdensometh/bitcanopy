@@ -16,12 +16,22 @@ The public smoke script uses the three explicit 9×5 sample grids and the crop i
 
 ```sh
 bitcanopy pack-masks masks.btc low.pgm high.pgm --band-rows 4 --plane-order reverse
+bitcanopy pack-masks masks.btc low.pgm high.pgm --band-heights 1,8,3,2
 bitcanopy catalog masks.btc --layout --metrics
 bitcanopy audit masks.btc --band 1 --planes --metrics
 bitcanopy extract masks.btc crop.pgm --window 2,3,5,4 --coverage crop-coverage.pgm
 bitcanopy compare masks.btc reference.pgm --window 2,3,5,4
 bitcanopy repack masks.btc new-bands.btc --band-rows 7
 ```
+
+`--band-rows` writes a fixed-height layout (version 1). `--band-heights` writes a
+version 2 archive whose bands have the listed heights; the values must partition
+the raster and each is between 1 and 1,024 rows, the write-time band-height
+ceiling. The two options are mutually exclusive. A window may straddle the
+boundary between a short and a tall band: every pixel is still placed on its
+logical row, and a damaged band only removes its own row interval while healthy
+bands outside that interval remain readable. Existing fixed-height version 1
+archives open without conversion.
 
 The first mask is the least-significant bit. P5 data contains one byte per sample, with no sample rescaling. A P5 maximum of 1 is required for individual masks. When writing P5, the maximum equals the largest value representable at the image depth. P5 files must contain exactly the declared sample bytes. The reader accepts whitespace and comments before header tokens. The final token ends with one whitespace delimiter, with CRLF treated as one delimiter.
 
@@ -31,8 +41,8 @@ CLI exit 0 means complete, 2 means a partial or differing result, 1 means the op
 
 ## Library contract
 
-- `encode` accepts any `SampleRows` implementation whose rows remain stable between reads. It writes to an empty `Write + Seek` object. `RowEncoder` accepts rows from a sequential source and publishes the header on successful finalization.
-- `Archive::open` reads the fixed header and independently reads each directory slot. `Catalog::plan` reports the logical band intersections, physically contiguous spans, and upper bounds on subsequent decode I/O. A plan estimates work, while `Archive::metrics` reports counters from reads that actually occurred.
+- `encode` accepts any `SampleRows` implementation whose rows remain stable between reads. It writes to an empty `Write + Seek` object. `encode_variable` takes explicit per-band heights and writes a version 2 archive. `RowEncoder` accepts rows from a sequential source and publishes the header on successful finalization; `RowEncoder::new_variable` is its variable-height constructor.
+- `Archive::open` reads the fixed header and independently reads each directory slot. For version 2 archives it assembles the per-band extents from the slot identities before validating the slots, so a damaged middle entry still names its affected row interval. `Catalog::plan` reports the logical band intersections, physically contiguous spans, and upper bounds on subsequent decode I/O. A plan estimates work, while `Archive::metrics` reports counters from reads that actually occurred.
 - `Archive::audit` and `audit_window` check directory eligibility, band integrity, plane placement, packet syntax and padding without an output canvas. `visit_window` hands only verified intersections to a `RasterSink`; rejected bands produce separate events with fault context. Events arrive in ascending logical row order.
 - `Archive::extract` accumulates a canvas, tracks each row's coverage, and returns all faults encountered in the selected bands. Resource errors end the call and leave the cumulative counters available on the open archive.
 - `CompareSink` consumes a reference P5 with either the full source extent or the selected window extent. It records differing pixels separately from unavailable regions and bounds the number of individual differences retained.

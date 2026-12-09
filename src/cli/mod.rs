@@ -20,9 +20,10 @@ Usage:
   bitcanopy compare <archive.btc> <reference.pgm> [--window x,y,w,h] [--max-diffs n] [--metrics]
   bitcanopy repack <archive.btc> <output.btc> [extraction and encoding options]
 
-Encoding options: --band-rows n, --codec adaptive|raw|zero-runs|xor-runs,
+Encoding options: --band-rows n, --band-heights h1,h2,..., --codec adaptive|raw|zero-runs|xor-runs,
   --band-order forward|reverse, --plane-order forward|reverse, --details
   pack and pack-masks: --stream for forward row input
+  --band-heights writes a version 2 archive; each height is 1..=1024 and the list partitions the raster
 Extraction options: --window x,y,w,h, --coverage <coverage.pgm>, --fill n, --metrics
   extract: --strict, --stream
   repack rejects holes unless --fill is supplied

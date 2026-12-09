@@ -59,7 +59,7 @@ pub struct EncodeReport {
 
 impl EncodeReport {
     pub fn write_report(&self, mut writer: impl Write, detailed: bool) -> std::io::Result<()> {
-        let size = self.geometry;
+        let size = &self.geometry;
         writeln!(
             writer,
             "size={}x{} depth={} band_rows={} bands={} archive_bytes={} directory_bytes={}",

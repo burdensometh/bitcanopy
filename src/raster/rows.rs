@@ -10,7 +10,7 @@ pub fn compose_masks<Mask: SampleRows>(masks: &[Mask], limits: Limits) -> Result
     let depth = u8::try_from(masks.len()).unwrap_or(u8::MAX);
     let geometry = Geometry::new(first.width(), first.height(), depth, 1)?;
     let width = geometry.width() as usize;
-    let count = checked_pixels(geometry, limits)?;
+    let count = checked_pixels(&geometry, limits)?;
     for (bit, mask) in masks.iter().enumerate() {
         if mask.width() != geometry.width() || mask.height() != geometry.height() || mask.depth() != 1 {
             return Err(Fault::new(
@@ -30,7 +30,7 @@ pub fn compose_masks<Mask: SampleRows>(masks: &[Mask], limits: Limits) -> Result
 
 pub fn split_masks<S: SampleRows>(raster: &S, limits: Limits) -> Result<Vec<Raster>, Fault> {
     let geometry = raster.geometry(1)?;
-    let count = checked_pixels(geometry, limits)?;
+    let count = checked_pixels(&geometry, limits)?;
     let combined = geometry.pixels() * u64::from(geometry.depth());
     limits.check_output(combined)?;
     let width = geometry.width() as usize;
@@ -84,7 +84,7 @@ fn merge_mask<Mask: SampleRows>(
     Ok(())
 }
 
-fn checked_pixels(geometry: Geometry, limits: Limits) -> Result<usize, Fault> {
+fn checked_pixels(geometry: &Geometry, limits: Limits) -> Result<usize, Fault> {
     limits.check_output(geometry.pixels())?;
     usize::try_from(geometry.pixels()).map_err(|_| {
         Fault::new(ErrorKind::Overflow, Stage::SourceRaster, "sample count exceeds address space")

@@ -31,7 +31,7 @@ impl<R: Read + Seek> Archive<R> {
         &self.catalog
     }
 
-    pub fn geometry(&self) -> Geometry {
+    pub fn geometry(&self) -> &Geometry {
         self.catalog.geometry()
     }
 
@@ -63,7 +63,7 @@ impl<R: Read + Seek> Archive<R> {
             };
             events.push(event);
         }
-        Ok(AuditReport { geometry: self.geometry(), window, events })
+        Ok(AuditReport { geometry: self.geometry().clone(), window, events })
     }
 
     pub fn audit_band(&mut self, ordinal: u32) -> Result<BandEvent, Fault> {
@@ -89,7 +89,7 @@ impl<R: Read + Seek> Archive<R> {
     }
 
     pub fn visit_window<S: RasterSink>(&mut self, window: Rect, sink: &mut S) -> Result<AuditReport, Fault> {
-        let geometry = self.geometry();
+        let geometry = self.geometry().clone();
         let plan = self.catalog.plan(window)?;
         let mut events = Vec::new();
         reserve_events(&mut events, plan.range())?;
@@ -111,7 +111,7 @@ impl<R: Read + Seek> Archive<R> {
             };
             events.push(event);
         }
-        Ok(AuditReport { geometry, window, events })
+        Ok(AuditReport { geometry: geometry.clone(), window, events })
     }
 
     fn band_geometry(&self, ordinal: u32) -> Result<BandGeometry, Fault> {
