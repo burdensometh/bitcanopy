@@ -5,9 +5,48 @@ pub const DIRECTORY_ENTRY_BYTES: usize = 40;
 pub const BAND_HEADER_BYTES: usize = 20;
 pub const PLANE_DESCRIPTOR_BYTES: usize = 20;
 
+/// Maximum spacing between absolute anchor rows in a windowed XOR plane.
+/// It never exceeds the maximum nominal band height.
+pub const MAX_ANCHOR_INTERVAL: u16 = 1024;
+
+/// Default anchor spacing for newly written version 2 windowed XOR planes.
+/// A two-row window anywhere in a band rebuilds at most one anchor span plus
+/// the window; the canonical 1000-row band tail keeps the reconstructed
+/// neighborhood well below the 96-row acceptance bound.
+pub const DEFAULT_ANCHOR_INTERVAL: u16 = 96;
+
 const MAGIC: &[u8; 8] = b"BITCNPY\n";
 const BAND_MAGIC: &[u8; 4] = b"BNDC";
-const VERSION: u16 = 1;
+const VERSION_V1: u16 = 1;
+const VERSION_V2: u16 = 2;
+
+/// Archive format generation.
+///
+/// Version 1 uses the original whole-band checksum preflight and sequential
+/// XOR chains from the first row. Version 2 adds the windowed XOR anchor
+/// codec ([`Codec::XorAnchor`]) with a row index and per-record checksums, so
+/// a small window only rebuilds its dependency neighborhood and corrupted
+/// records are isolated to the rows that depend on them.
+#[repr(u16)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FormatVersion {
+    V1 = VERSION_V1,
+    V2 = VERSION_V2,
+}
+
+impl FormatVersion {
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    pub fn from_wire(value: u16) -> Option<Self> {
+        match value {
+            VERSION_V1 => Some(Self::V1),
+            VERSION_V2 => Some(Self::V2),
+            _ => None,
+        }
+    }
+}
 
 fn u16_at(bytes: &[u8], start: usize) -> u16 {
     u16::from_le_bytes(bytes[start..start + 2].try_into().expect("wire record field"))
@@ -26,14 +65,20 @@ pub struct Header {
     pub geometry: Geometry,
     pub directory_offset: u64,
     pub directory_size: u64,
+    pub version: FormatVersion,
 }
 
 impl Header {
     pub fn new(geometry: Geometry) -> Self {
+        Self::new_version(geometry, FormatVersion::V1)
+    }
+
+    pub fn new_version(geometry: Geometry, version: FormatVersion) -> Self {
         Self {
             geometry,
             directory_offset: HEADER_BYTES as u64,
             directory_size: u64::from(geometry.band_count()) * DIRECTORY_ENTRY_BYTES as u64,
+            version,
         }
     }
 
@@ -51,7 +96,7 @@ impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut bytes = [0u8; HEADER_BYTES];
         bytes[..8].copy_from_slice(MAGIC);
-        bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[8..10].copy_from_slice(&self.version.as_u16().to_le_bytes());
         bytes[10..12].copy_from_slice(&(HEADER_BYTES as u16).to_le_bytes());
         bytes[12..16].copy_from_slice(&self.geometry.width().to_le_bytes());
         bytes[16..20].copy_from_slice(&self.geometry.height().to_le_bytes());
@@ -72,9 +117,9 @@ impl Header {
         if checksum(&bytes[..44]) != u32_at(bytes, 44) {
             return Err(Fault::new(ErrorKind::Checksum, Stage::Header, "header checksum differs").at(44));
         }
-        if u16_at(bytes, 8) != VERSION {
-            return Err(Fault::new(ErrorKind::UnsupportedVersion, Stage::Header, "only version 1 is supported").at(8));
-        }
+        let version = FormatVersion::from_wire(u16_at(bytes, 8)).ok_or_else(|| {
+            Fault::new(ErrorKind::UnsupportedVersion, Stage::Header, "unsupported archive version").at(8)
+        })?;
         if u16_at(bytes, 10) as usize != HEADER_BYTES || bytes[23] != 0 {
             return Err(Fault::new(ErrorKind::ReservedField, Stage::Header, "invalid header length or flags").at(10));
         }
@@ -86,7 +131,12 @@ impl Header {
         if u64_at(bytes, 28) != expected.directory_offset || u64_at(bytes, 36) != expected.directory_size {
             return Err(Fault::new(ErrorKind::PlaneLayout, Stage::Header, "version 1 requires a fixed front directory").at(28));
         }
-        Ok(expected)
+        Ok(Self {
+            geometry,
+            directory_offset: expected.directory_offset,
+            directory_size: expected.directory_size,
+            version,
+        })
     }
 }
 
@@ -187,6 +237,9 @@ pub enum Codec {
     Raw = 0,
     ZeroRuns = 1,
     XorRuns = 2,
+    /// Windowed XOR runs with periodic absolute anchor rows, a row-index and
+    /// per-record checksums. Only emitted by format version 2 archives.
+    XorAnchor = 3,
 }
 
 impl Codec {
@@ -195,6 +248,7 @@ impl Codec {
             Self::Raw => "raw",
             Self::ZeroRuns => "zero-runs",
             Self::XorRuns => "xor-runs",
+            Self::XorAnchor => "xor-anchor",
         }
     }
 
@@ -203,6 +257,7 @@ impl Codec {
             0 => Some(Self::Raw),
             1 => Some(Self::ZeroRuns),
             2 => Some(Self::XorRuns),
+            3 => Some(Self::XorAnchor),
             _ => None,
         }
     }
@@ -216,6 +271,9 @@ pub struct PlaneDescriptor {
     pub length: u32,
     pub stride: u32,
     pub digest: u32,
+    /// Anchor row interval for [`Codec::XorAnchor`]; zero for other codecs.
+    /// Stored in the descriptor's reserved bytes 2..4.
+    pub anchor_interval: u16,
 }
 
 impl PlaneDescriptor {
@@ -223,6 +281,7 @@ impl PlaneDescriptor {
         let mut bytes = [0u8; PLANE_DESCRIPTOR_BYTES];
         bytes[0] = self.bit;
         bytes[1] = self.codec as u8;
+        bytes[2..4].copy_from_slice(&self.anchor_interval.to_le_bytes());
         bytes[4..8].copy_from_slice(&self.offset.to_le_bytes());
         bytes[8..12].copy_from_slice(&self.length.to_le_bytes());
         bytes[12..16].copy_from_slice(&self.stride.to_le_bytes());
@@ -245,7 +304,16 @@ impl PlaneDescriptor {
             return Err(fault(ErrorKind::PlaneIdentity, 0, "plane bit exceeds sample depth"));
         }
         let codec = Codec::from_wire(bytes[1]).ok_or_else(|| fault(ErrorKind::UnsupportedCodec, 1, "unknown plane codec"))?;
-        if u16_at(bytes, 2) != 0 {
+        let anchor_interval = u16_at(bytes, 2);
+        if codec == Codec::XorAnchor {
+            if !(1..=MAX_ANCHOR_INTERVAL).contains(&anchor_interval) {
+                return Err(fault(
+                    ErrorKind::ReservedField,
+                    2,
+                    "anchor interval must be between 1 and 1024 rows",
+                ));
+            }
+        } else if anchor_interval != 0 {
             return Err(fault(ErrorKind::ReservedField, 2, "plane flags are reserved"));
         }
         let plane = Self {
@@ -255,6 +323,7 @@ impl PlaneDescriptor {
             length: u32_at(bytes, 8),
             stride: u32_at(bytes, 12),
             digest: u32_at(bytes, 16),
+            anchor_interval,
         };
         let payload_start = BAND_HEADER_BYTES + usize::from(geometry.depth()) * PLANE_DESCRIPTOR_BYTES;
         if (plane.offset as usize) < payload_start || plane.length == 0 || plane.end() > entry.length {

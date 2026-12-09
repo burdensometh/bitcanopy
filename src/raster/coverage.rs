@@ -120,6 +120,42 @@ impl CoverageLog {
         self.cursor = run.end;
         Ok(())
     }
+
+    /// Record a single row in ascending order, coalescing adjacent rows with
+    /// the same coverage status into one run.
+    pub(crate) fn record_row(
+        &mut self,
+        band: BandGeometry,
+        y: u32,
+        status: RowCoverage,
+    ) -> Result<(), Fault> {
+        if self.cursor != y {
+            return Err(Fault::new(
+                ErrorKind::Bounds,
+                Stage::Assemble,
+                "row coverage event is outside the next expected row",
+            )
+            .in_band(band.ordinal)
+            .in_row(self.cursor));
+        }
+        if let Some(last) = self.runs.last_mut() {
+            if last.end == y && last.status == status {
+                last.end = y + 1;
+            } else {
+                self.runs.push(CoverageRun { start: y, end: y + 1, status });
+            }
+        } else {
+            self.runs.push(CoverageRun { start: y, end: y + 1, status });
+        }
+        if status.is_verified() {
+            self.totals.verified += 1;
+        } else {
+            self.totals.unavailable += 1;
+        }
+        self.totals.pending -= 1;
+        self.cursor = y + 1;
+        Ok(())
+    }
 }
 
 impl RasterSink for CoverageLog {
@@ -133,6 +169,31 @@ impl RasterSink for CoverageLog {
 
     fn rejected(&mut self, band: BandGeometry, rect: Rect, _fault: &Fault) -> Result<(), Fault> {
         self.record(band, rect, RowCoverage::Rejected(band.ordinal))
+    }
+
+    fn deliver_rows(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        rows: &[super::RowDelivery<'_>],
+    ) -> Result<(), Fault> {
+        if rows.len() != rect.height() as usize {
+            return Err(Fault::new(
+                ErrorKind::InvalidRaster,
+                Stage::Assemble,
+                "coverage delivery row count disagrees with the intersection",
+            )
+            .in_band(band.ordinal));
+        }
+        for row in rows {
+            let status = if row.samples.is_some() {
+                RowCoverage::Verified(band.ordinal)
+            } else {
+                RowCoverage::Rejected(band.ordinal)
+            };
+            self.record_row(band, row.y, status)?;
+        }
+        Ok(())
     }
 }
 

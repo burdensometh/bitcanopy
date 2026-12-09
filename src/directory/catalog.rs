@@ -81,6 +81,10 @@ impl Catalog {
         self.header.geometry
     }
 
+    pub fn format_version(&self) -> crate::format::FormatVersion {
+        self.header.version
+    }
+
     pub fn directory_size(&self) -> u64 {
         self.header.directory_size
     }

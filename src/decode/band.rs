@@ -13,14 +13,37 @@ use super::report::{BandReport, PlaneReport};
 
 const CHECK_BLOCK: usize = 8192;
 
+/// Per-row verification state for a windowed (format 2 anchor) band. The
+/// vector is aligned with the requested band intersection rows.
+pub(super) struct RowState {
+    pub(super) y: u32,
+    pub(super) ok: bool,
+    pub(super) fault: Option<Fault>,
+}
+
 pub(super) struct DecodedBand<'a> {
     pub(super) report: BandReport,
     raster: Option<BandRaster<'a>>,
+    outcomes: Option<Vec<RowState>>,
 }
 
 impl<'a> DecodedBand<'a> {
-    pub(super) fn into_parts(self) -> (BandReport, Option<(Rect, Buffer<'a>)>) {
-        (self.report, self.raster.map(|raster| (raster.zone, raster.data)))
+    pub(super) fn new_legacy(report: BandReport, raster: Option<BandRaster<'a>>) -> Self {
+        Self { report, raster, outcomes: None }
+    }
+
+    pub(super) fn new_windowed(
+        report: BandReport,
+        raster: Option<BandRaster<'a>>,
+        outcomes: Vec<RowState>,
+    ) -> Self {
+        Self { report, raster, outcomes: Some(outcomes) }
+    }
+
+    pub(super) fn into_parts(
+        self,
+    ) -> (BandReport, Option<(Rect, Buffer<'a>)>, Option<Vec<RowState>>) {
+        (self.report, self.raster.map(|raster| (raster.zone, raster.data)), self.outcomes)
     }
 }
 
@@ -35,6 +58,19 @@ pub(super) fn read_band<'a, R: Read + Seek>(
         .map_err(|fault| fault.in_band(entry.band.ordinal))?;
     verify_band_checksum(source, meter, entry)?;
     let plane_table = read_plane_table(source, meter, geometry, entry)?;
+    decode_legacy_band(source, meter, geometry, entry, plane_table, region)
+}
+
+/// Decode a plane table with the original per-plane full-row path. Shared by
+/// version 1 archives and version 2 bands whose planes all use legacy codecs.
+pub(super) fn decode_legacy_band<'a, R: Read + Seek>(
+    source: &mut Source<R>,
+    meter: &'a Meter,
+    geometry: Geometry,
+    entry: Entry,
+    plane_table: [Option<PlaneDescriptor>; 8],
+    region: Option<Rect>,
+) -> Result<DecodedBand<'a>, Fault> {
     let mut raster = match region {
         Some(zone) => Some(BandRaster::new(meter, zone).map_err(|fault| fault.in_band(entry.band.ordinal))?),
         None => None,
@@ -44,23 +80,23 @@ pub(super) fn read_band<'a, R: Read + Seek>(
         let stats = read_plane(source, meter, geometry, entry, plane, raster.as_mut())?;
         report.record_plane(stats);
     }
-    Ok(DecodedBand { report, raster })
+    Ok(DecodedBand::new_legacy(report, raster))
 }
 
-struct BandRaster<'a> {
+pub(super) struct BandRaster<'a> {
     zone: Rect,
     data: Buffer<'a>,
 }
 
 impl<'a> BandRaster<'a> {
-    fn new(meter: &'a Meter, zone: Rect) -> Result<Self, Fault> {
+    pub(super) fn new(meter: &'a Meter, zone: Rect) -> Result<Self, Fault> {
         let length = usize::try_from(zone.pixels())
             .map_err(|_| Fault::new(ErrorKind::Overflow, Stage::Assemble, "band intersection exceeds address space"))?;
         let data = meter.buffer(length, BufferKind::Staging, Stage::Assemble)?;
         Ok(Self { zone, data })
     }
 
-    fn insert(&mut self, meter: &Meter, y: u32, bit: u8, row: &[u8]) {
+    pub(super) fn insert(&mut self, meter: &Meter, y: u32, bit: u8, row: &[u8]) {
         if let Some(start) = self.zone.row_offset(y) {
             let width = self.zone.width() as usize;
             let output = &mut self.data[start..start + width];
@@ -70,7 +106,7 @@ impl<'a> BandRaster<'a> {
     }
 }
 
-fn verify_band_checksum<R: Read + Seek>(
+pub(super) fn verify_band_checksum<R: Read + Seek>(
     source: &mut Source<R>,
     meter: &Meter,
     entry: Entry,
@@ -95,7 +131,7 @@ fn verify_band_checksum<R: Read + Seek>(
     Ok(())
 }
 
-fn read_plane_table<R: Read + Seek>(
+pub(super) fn read_plane_table<R: Read + Seek>(
     source: &mut Source<R>,
     meter: &Meter,
     geometry: Geometry,
@@ -151,7 +187,7 @@ fn verify_disjoint(entry: Entry, planes: &[Option<PlaneDescriptor>; 8]) -> Resul
     Ok(())
 }
 
-fn read_plane<R: Read + Seek>(
+pub(super) fn read_plane<R: Read + Seek>(
     source: &mut Source<R>,
     meter: &Meter,
     geometry: Geometry,

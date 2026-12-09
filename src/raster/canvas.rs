@@ -4,10 +4,59 @@ use crate::meter::Limits;
 
 use super::{capacity_fault, validate_depth, Raster, SampleRows};
 
+/// One row of a band intersection delivered with row-local verification.
+///
+/// `samples` is the window-width assembled plane bits for a confirmed row;
+/// `None` means the row's dependency records were damaged and the row must be
+/// rejected. `fault` carries the first cause for a rejected row.
+#[derive(Debug, Clone, Copy)]
+pub struct RowDelivery<'a> {
+    pub y: u32,
+    pub samples: Option<&'a [u8]>,
+    pub fault: Option<&'a Fault>,
+}
+
 pub trait RasterSink {
     fn verified(&mut self, band: BandGeometry, rect: Rect, samples: &[u8]) -> Result<(), Fault>;
 
     fn rejected(&mut self, band: BandGeometry, rect: Rect, fault: &Fault) -> Result<(), Fault>;
+
+    /// Deliver a band intersection one row at a time, allowing some rows to
+    /// be confirmed while others are rejected by localized record damage.
+    ///
+    /// The default adapts the uniform cases to [`RasterSink::verified`] and
+    /// [`RasterSink::rejected`]; sinks that track per-row coverage override it
+    /// to preserve the healthy rows of a partially damaged band.
+    fn deliver_rows(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        rows: &[RowDelivery<'_>],
+    ) -> Result<(), Fault> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        if rows.iter().all(|row| row.samples.is_some()) {
+            let mut samples = Vec::with_capacity(rect.pixels() as usize);
+            for row in rows {
+                samples.extend_from_slice(row.samples.expect("verified delivery carries samples"));
+            }
+            self.verified(band, rect, &samples)
+        } else if rows.iter().all(|row| row.samples.is_none()) {
+            let fault = rows
+                .iter()
+                .find_map(|row| row.fault)
+                .ok_or_else(|| Fault::new(ErrorKind::Bounds, Stage::Assemble, "rejected row delivery lacks a fault"))?;
+            self.rejected(band, rect, fault)
+        } else {
+            Err(Fault::new(
+                ErrorKind::Bounds,
+                Stage::Assemble,
+                "sink does not support row-granular delivery of a partially verified band",
+            )
+            .in_band(band.ordinal))
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +199,57 @@ impl RasterSink for Canvas {
     fn rejected(&mut self, band: BandGeometry, rect: Rect, _fault: &Fault) -> Result<(), Fault> {
         let rows = self.pending(band, rect)?;
         self.coverage[rows].fill(RowCoverage::Rejected(band.ordinal));
+        Ok(())
+    }
+
+    fn deliver_rows(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        rows: &[RowDelivery<'_>],
+    ) -> Result<(), Fault> {
+        let range = self.pending(band, rect)?;
+        let width = self.window.width() as usize;
+        if rows.len() != range.len() {
+            return Err(Fault::new(
+                ErrorKind::InvalidRaster,
+                Stage::Assemble,
+                "row delivery count disagrees with the band intersection",
+            )
+            .in_band(band.ordinal));
+        }
+        let max_sample = validate_depth(self.depth)?;
+        for (index, delivery) in rows.iter().enumerate() {
+            let row_index = range.start + index;
+            match delivery.samples {
+                Some(samples) => {
+                    if samples.len() != width {
+                        return Err(Fault::new(
+                            ErrorKind::InvalidRaster,
+                            Stage::Assemble,
+                            "delivered row sample count disagrees with window width",
+                        )
+                        .in_band(band.ordinal)
+                        .in_row(delivery.y));
+                    }
+                    if samples.iter().any(|&sample| sample > max_sample) {
+                        return Err(Fault::new(
+                            ErrorKind::PixelRange,
+                            Stage::Assemble,
+                            "published sample exceeds archive depth",
+                        )
+                        .in_band(band.ordinal)
+                        .in_row(delivery.y));
+                    }
+                    let offset = row_index * width;
+                    self.pixels[offset..offset + width].copy_from_slice(samples);
+                    self.coverage[row_index] = RowCoverage::Verified(band.ordinal);
+                }
+                None => {
+                    self.coverage[row_index] = RowCoverage::Rejected(band.ordinal);
+                }
+            }
+        }
         Ok(())
     }
 }

@@ -22,6 +22,8 @@ Usage:
 
 Encoding options: --band-rows n, --codec adaptive|raw|zero-runs|xor-runs,
   --band-order forward|reverse, --plane-order forward|reverse, --details
+  --format 1|2 (default 2; format 2 adds windowed XOR anchors and row-local
+  damage isolation), --xor-anchor-rows n (default 96)
   pack and pack-masks: --stream for forward row input
 Extraction options: --window x,y,w,h, --coverage <coverage.pgm>, --fill n, --metrics
   extract: --strict, --stream

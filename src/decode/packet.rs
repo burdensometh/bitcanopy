@@ -50,6 +50,13 @@ impl<'a, R: Read + Seek> PlaneReader<'a, R> {
         match self.plane.codec {
             Codec::Raw => self.read(target, self.end)?,
             Codec::ZeroRuns | Codec::XorRuns => self.read_packets(target)?,
+            Codec::XorAnchor => {
+                return Err(self.fault(
+                    ErrorKind::UnsupportedCodec,
+                    row_position,
+                    "windowed anchor plane requires the windowed decoder",
+                ));
+            }
         }
         if let Some(history) = previous {
             for (byte, prior) in target.iter_mut().zip(history.iter_mut()) {

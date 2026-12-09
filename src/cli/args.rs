@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
 
 use bitcanopy::encode::LayoutOrder;
-use bitcanopy::{Compression, EncodeOptions, Limits, Rect};
+use bitcanopy::{Compression, EncodeOptions, FormatVersion, Limits, Rect};
 
 use super::Failure;
 
@@ -17,6 +17,7 @@ const VALUES: &[&str] = &[
     "codec",
     "coverage",
     "fill",
+    "format",
     "max-archive-bytes",
     "max-band-bytes",
     "max-directory-entries",
@@ -29,6 +30,7 @@ const VALUES: &[&str] = &[
     "max-stage-bytes",
     "plane-order",
     "window",
+    "xor-anchor-rows",
 ];
 
 pub(super) enum Command {
@@ -243,12 +245,22 @@ impl Args {
         if let Some(value) = self.number("band-rows")? {
             options.band_rows = value;
         }
+        if let Some(value) = self.number::<u16>("xor-anchor-rows")? {
+            options.xor_anchor_rows = value;
+        }
+        if let Some(value) = self.number::<u16>("format")? {
+            options.format = match value {
+                1 => FormatVersion::V1,
+                2 => FormatVersion::V2,
+                _ => return Err(Failure::usage("--format must be 1 or 2")),
+            };
+        }
         if let Some(codec) = self.text("codec")? {
             options.compression = match codec.as_str() {
                 "adaptive" => Compression::Adaptive,
                 "raw" => Compression::Raw,
                 "zero-runs" => Compression::ZeroRuns,
-                "xor-runs" => Compression::XorRuns,
+                "xor-runs" | "xor-anchor" => Compression::XorRuns,
                 _ => return Err(Failure::usage(format!("unrecognized codec {codec}"))),
             };
         }

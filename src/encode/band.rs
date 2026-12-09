@@ -1,10 +1,11 @@
 use crate::format::{
-    checksum, BandGeometry, BandHeader, Codec, ErrorKind, Fault, Geometry, PlaneDescriptor, Stage,
-    BAND_HEADER_BYTES, PLANE_DESCRIPTOR_BYTES,
+    checksum, BandGeometry, BandHeader, Codec, ErrorKind, Fault, FormatVersion, Geometry,
+    PlaneDescriptor, Stage, BAND_HEADER_BYTES, PLANE_DESCRIPTOR_BYTES,
 };
 use crate::meter::Limits;
 use crate::raster::{pack_plane_row, SampleRows};
 
+use super::anchor::{anchor_payload_length, write_anchor_payload};
 use super::archive::LayoutOrder;
 use super::packets::{packed_size, write_packed};
 use super::report::WrittenPlane;
@@ -41,6 +42,7 @@ struct Plan {
     bit: u8,
     codec: Codec,
     length: usize,
+    anchor_interval: u16,
 }
 
 pub(super) fn build<S: SampleRows>(
@@ -50,6 +52,8 @@ pub(super) fn build<S: SampleRows>(
     compression: Compression,
     order: LayoutOrder,
     limits: Limits,
+    format: FormatVersion,
+    anchor_interval: u16,
 ) -> Result<BuiltBand, Fault> {
     let stamp = |fault: Fault| fault.in_band(band.ordinal);
     let mut scratch = Scratch::new(geometry, limits).map_err(stamp)?;
@@ -58,7 +62,17 @@ pub(super) fn build<S: SampleRows>(
     let mut capacity = prefix;
     for physical in 0..geometry.depth() {
         let bit = order.ordinal(u32::from(physical), u32::from(geometry.depth())) as u8;
-        let plan = estimate(source, geometry, band, bit, compression, &mut scratch).map_err(stamp)?;
+        let plan = estimate(
+            source,
+            geometry,
+            band,
+            bit,
+            compression,
+            format,
+            anchor_interval,
+            &mut scratch,
+        )
+        .map_err(stamp)?;
         capacity += plan.length;
         plans[usize::from(physical)] = Some(plan);
     }
@@ -80,6 +94,7 @@ pub(super) fn build<S: SampleRows>(
             length: plan.length as u32,
             stride: geometry.stride() as u32,
             digest: checksum(&data[start..]),
+            anchor_interval: plan.anchor_interval,
         };
         let slot = BAND_HEADER_BYTES + index * PLANE_DESCRIPTOR_BYTES;
         data[slot..slot + PLANE_DESCRIPTOR_BYTES].copy_from_slice(&descriptor.encode());
@@ -182,11 +197,25 @@ fn estimate<S: SampleRows>(
     band: BandGeometry,
     bit: u8,
     compression: Compression,
+    format: FormatVersion,
+    anchor_interval: u16,
     scratch: &mut Scratch,
 ) -> Result<Plan, Fault> {
     let raw = geometry.stride() * usize::from(band.rows);
     if compression == Compression::Raw {
-        return Ok(Plan { bit, codec: Codec::Raw, length: raw });
+        return Ok(Plan { bit, codec: Codec::Raw, length: raw, anchor_interval: 0 });
+    }
+    if format == FormatVersion::V2 {
+        return estimate_v2(
+            source,
+            geometry,
+            band,
+            bit,
+            compression,
+            anchor_interval,
+            raw,
+            scratch,
+        );
     }
     let mut plain = 0;
     let mut delta = 0;
@@ -209,7 +238,59 @@ fn estimate<S: SampleRows>(
         Compression::Adaptive if plain <= delta => (Codec::ZeroRuns, plain),
         Compression::Adaptive => (Codec::XorRuns, delta),
     };
-    Ok(Plan { bit, codec, length })
+    Ok(Plan { bit, codec, length, anchor_interval: 0 })
+}
+
+fn estimate_v2<S: SampleRows>(
+    source: &S,
+    geometry: Geometry,
+    band: BandGeometry,
+    bit: u8,
+    compression: Compression,
+    anchor_interval: u16,
+    raw: usize,
+    scratch: &mut Scratch,
+) -> Result<Plan, Fault> {
+    match compression {
+        Compression::Raw => Ok(Plan { bit, codec: Codec::Raw, length: raw, anchor_interval: 0 }),
+        Compression::XorRuns => Ok(Plan {
+            bit,
+            codec: Codec::XorAnchor,
+            length: anchor_payload_length(source, geometry, band, bit, anchor_interval)?,
+            anchor_interval,
+        }),
+        Compression::ZeroRuns => {
+            let mut plain = 0;
+            scratch.start();
+            for y in band.y..band.end() {
+                sample(source, geometry, y, bit, scratch)?;
+                plain += packed_size(&scratch.packed);
+            }
+            Ok(Plan { bit, codec: Codec::ZeroRuns, length: plain, anchor_interval: 0 })
+        }
+        Compression::Adaptive => {
+            let mut plain = 0;
+            scratch.start();
+            for y in band.y..band.end() {
+                sample(source, geometry, y, bit, scratch)?;
+                plain += packed_size(&scratch.packed);
+            }
+            let anchor = anchor_payload_length(source, geometry, band, bit, anchor_interval)?;
+            let (codec, length) = if raw <= plain && raw <= anchor {
+                (Codec::Raw, raw)
+            } else if plain <= anchor {
+                (Codec::ZeroRuns, plain)
+            } else {
+                (Codec::XorAnchor, anchor)
+            };
+            Ok(Plan {
+                bit,
+                codec,
+                length,
+                anchor_interval: if codec == Codec::XorAnchor { anchor_interval } else { 0 },
+            })
+        }
+    }
 }
 
 fn write_plane<S: SampleRows>(
@@ -220,6 +301,18 @@ fn write_plane<S: SampleRows>(
     scratch: &mut Scratch,
     target: &mut Vec<u8>,
 ) -> Result<(), Fault> {
+    if plan.codec == Codec::XorAnchor {
+        let before = target.len();
+        write_anchor_payload(source, geometry, band, plan.bit, plan.anchor_interval, target)?;
+        if target.len() - before != plan.length {
+            return Err(Fault::new(
+                ErrorKind::InvalidRaster,
+                Stage::SourceRaster,
+                "anchor plane size changed between planning and writing",
+            ));
+        }
+        return Ok(());
+    }
     let end = target.len() + plan.length;
     scratch.start();
     for y in band.y..band.end() {
@@ -231,6 +324,16 @@ fn write_plane<S: SampleRows>(
             Codec::XorRuns => {
                 scratch.fold_delta();
                 write_packed(&scratch.delta, target, available)?;
+            }
+            // Handled by the one-shot anchor writer before the row loop.
+            Codec::XorAnchor => {
+                return Err(Fault::new(
+                    ErrorKind::InvalidRaster,
+                    Stage::Encode,
+                    "anchor plane reached the sequential row writer",
+                )
+                    .in_band(band.ordinal)
+                    .in_plane(plan.bit));
             }
         }
     }

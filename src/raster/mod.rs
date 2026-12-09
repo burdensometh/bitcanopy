@@ -7,7 +7,7 @@ mod pixels;
 mod rows;
 mod stream;
 
-pub use canvas::{Canvas, RasterSink, Recovered, RecoveryPolicy, RowCoverage};
+pub use canvas::{Canvas, RasterSink, Recovered, RecoveryPolicy, RowCoverage, RowDelivery};
 pub use compare::{CompareReport, CompareSink, ReferenceExtent, SampleMismatch};
 pub use coverage::{CoverageLog, CoverageRun, CoverageTotals};
 pub use repack::{PreparedRepack, RepackOptions};

@@ -7,6 +7,8 @@ use crate::raster::{Canvas, RasterSink, Recovered};
 
 use super::band::{read_band, DecodedBand};
 use super::report::{AuditReport, BandEvent};
+use super::windowed::read_band_v2;
+use crate::raster::RowDelivery;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DecodeOptions {
@@ -99,9 +101,32 @@ impl<R: Read + Seek> Archive<R> {
             let region = item.region;
             let event = match self.decode(band.ordinal, Some(region))? {
                 Attempt::Verified(decoded) => {
-                    let (report, output) = decoded.into_parts();
-                    let (zone, samples) = output.expect("decode with a region stages its output");
-                    sink.verified(band, zone, &samples)?;
+                    let (report, output, outcomes) = decoded.into_parts();
+                    match outcomes {
+                        Some(states) => {
+                            let (zone, samples) =
+                                output.expect("windowed decode stages its output");
+                            let width = zone.width() as usize;
+                            let deliveries: Vec<RowDelivery<'_>> = states
+                                .iter()
+                                .enumerate()
+                                .map(|(index, state)| {
+                                    let start = index * width;
+                                    let row = &samples[start..start + width];
+                                    RowDelivery {
+                                        y: state.y,
+                                        samples: if state.ok { Some(row) } else { None },
+                                        fault: state.fault.as_ref(),
+                                    }
+                                })
+                                .collect();
+                            sink.deliver_rows(band, zone, &deliveries)?;
+                        }
+                        None => {
+                            let (zone, samples) = output.expect("decode with a region stages its output");
+                            sink.verified(band, zone, &samples)?;
+                        }
+                    }
                     BandEvent::Verified(report)
                 }
                 Attempt::Rejected(fault) => {
@@ -130,7 +155,13 @@ impl<R: Read + Seek> Archive<R> {
         self.meter.attempt_band();
         match status {
             SlotStatus::Addressable(entry) => {
-                match read_band(&mut self.source, &self.meter, geometry, *entry, region) {
+                let version = self.catalog.format_version();
+                let result = if version == crate::format::FormatVersion::V1 {
+                    read_band(&mut self.source, &self.meter, geometry, *entry, region)
+                } else {
+                    read_band_v2(&mut self.source, &self.meter, geometry, *entry, region)
+                };
+                match result {
                     Ok(decoded) => {
                         self.meter.finish_band(true);
                         Ok(Attempt::Verified(decoded))

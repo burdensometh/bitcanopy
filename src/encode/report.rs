@@ -14,7 +14,7 @@ impl CodecTotals {
         let target = match codec {
             Codec::Raw => &mut self.raw,
             Codec::ZeroRuns => &mut self.zero_runs,
-            Codec::XorRuns => &mut self.xor_runs,
+            Codec::XorRuns | Codec::XorAnchor => &mut self.xor_runs,
         };
         *target += 1;
     }

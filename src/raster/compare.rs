@@ -3,9 +3,7 @@ use std::io::{BufRead, Write};
 use crate::format::{BandGeometry, ErrorKind, Fault, Geometry, Rect, Stage};
 use crate::meter::Limits;
 
-use super::{
-    capacity_fault, CoverageLog, CoverageRun, PgmReader, RasterSink,
-};
+use super::{capacity_fault, CoverageLog, CoverageRun, PgmReader, RasterSink, RowCoverage};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceExtent {
@@ -223,6 +221,47 @@ impl<R: BufRead> RasterSink for CompareSink<R> {
         self.report.coverage.rejected(band, rect, fault)?;
         self.report.unavailable += rect.pixels();
         self.next_output = rect.bottom();
+        Ok(())
+    }
+
+    fn deliver_rows(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        rows: &[super::RowDelivery<'_>],
+    ) -> Result<(), Fault> {
+        self.check_region(band, rect)?;
+        if rows.len() != rect.height() as usize {
+            return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Assemble, "row delivery count disagrees with region")
+                .in_band(band.ordinal));
+        }
+        let width = rect.width() as u64;
+        for delivery in rows {
+            match delivery.samples {
+                Some(row) => {
+                    if row.len() as u64 != width {
+                        return Err(Fault::new(
+                            ErrorKind::InvalidRaster,
+                            Stage::Assemble,
+                            "compared row width disagrees with window",
+                        )
+                        .in_band(band.ordinal)
+                        .in_row(delivery.y));
+                    }
+                    self.compare_row(delivery.y, band.ordinal, row)?;
+                    self.report
+                        .coverage
+                        .record_row(band, delivery.y, RowCoverage::Verified(band.ordinal))?;
+                }
+                None => {
+                    self.report.unavailable += width;
+                    self.report
+                        .coverage
+                        .record_row(band, delivery.y, RowCoverage::Rejected(band.ordinal))?;
+                }
+            }
+            self.next_output = delivery.y + 1;
+        }
         Ok(())
     }
 }

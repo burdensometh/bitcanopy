@@ -1,6 +1,9 @@
 use std::io::{Seek, SeekFrom, Write};
 
-use crate::format::{checksum, BandGeometry, Entry, ErrorKind, Fault, Geometry, Header, Stage, HEADER_BYTES};
+use crate::format::{
+    checksum, BandGeometry, Entry, ErrorKind, Fault, FormatVersion, Geometry, Header, Stage,
+    DEFAULT_ANCHOR_INTERVAL, HEADER_BYTES, MAX_ANCHOR_INTERVAL,
+};
 use crate::meter::Limits;
 use crate::raster::SampleRows;
 
@@ -30,6 +33,12 @@ pub struct EncodeOptions {
     pub band_order: LayoutOrder,
     pub plane_order: LayoutOrder,
     pub limits: Limits,
+    /// Archive generation to write. Version 2 enables windowed XOR anchor
+    /// planes and row-local validation; version 1 reproduces the original
+    /// sequential format and validation behavior.
+    pub format: FormatVersion,
+    /// Anchor spacing in rows for version 2 `Compression::XorRuns` planes.
+    pub xor_anchor_rows: u16,
 }
 
 impl Default for EncodeOptions {
@@ -40,7 +49,24 @@ impl Default for EncodeOptions {
             band_order: LayoutOrder::Forward,
             plane_order: LayoutOrder::Forward,
             limits: Limits::default(),
+            format: FormatVersion::V2,
+            xor_anchor_rows: DEFAULT_ANCHOR_INTERVAL,
         }
+    }
+}
+
+impl EncodeOptions {
+    pub(super) fn validate_anchor_interval(self) -> Result<u16, Fault> {
+        if !(1..=MAX_ANCHOR_INTERVAL).contains(&self.xor_anchor_rows) {
+            return Err(Fault::new(
+                ErrorKind::Dimensions,
+                Stage::Encode,
+                format!(
+                    "xor anchor interval must be between 1 and {MAX_ANCHOR_INTERVAL} rows"
+                ),
+            ));
+        }
+        Ok(self.xor_anchor_rows)
     }
 }
 
@@ -72,7 +98,8 @@ pub(super) struct ArchiveWriter<'a, W> {
 
 impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
     pub(super) fn new(writer: &'a mut W, geometry: Geometry, options: EncodeOptions) -> Result<Self, Fault> {
-        let header = Header::new(geometry);
+        options.validate_anchor_interval()?;
+        let header = Header::new_version(geometry, options.format);
         let band_count = geometry.band_count();
         options.limits.check_directory(band_count)?;
         options.limits.check_archive(header.payload_start())?;
@@ -103,7 +130,16 @@ impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
             Fault::limit("encode-input-stage-bytes", stage_bytes, options.limits.max_stage_bytes).in_band(band.ordinal)
         })?;
         let limits = Limits { max_stage_bytes, ..options.limits };
-        let built = build(source, self.geometry, band, options.compression, options.plane_order, limits)?;
+        let built = build(
+            source,
+            self.geometry,
+            band,
+            options.compression,
+            options.plane_order,
+            limits,
+            options.format,
+            options.xor_anchor_rows,
+        )?;
         let entry = Entry {
             band,
             offset: self.storage.end,

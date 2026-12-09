@@ -116,28 +116,45 @@ impl<W: Write, M: Write> PgmSink<W, M> {
         }
         for index in 0..region.height() as usize {
             let start = index * self.width;
-            let row = data.map_or(&self.filler[..], |bytes| &bytes[start..start + self.width]);
-            let result = self.pixels.write_all(row);
-            if let Err(error) = result {
+            let row = data.map_or(None, |bytes| Some(&bytes[start..start + self.width]));
+            self.write_row(band, region.y() + index as u32, row)?;
+        }
+        Ok(())
+    }
+
+    fn write_row(&mut self, band: BandGeometry, y: u32, data: Option<&[u8]>) -> Result<(), Fault> {
+        if let Some(row) = data {
+            if row.len() != self.width {
+                return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Output, "delivered row width differs from window")
+                    .in_band(band.ordinal)
+                    .in_row(y));
+            }
+            if row.iter().any(|&byte| byte > self.max_sample) {
+                return Err(Fault::new(ErrorKind::PixelRange, Stage::Output, "delivered sample exceeds image depth")
+                    .in_band(band.ordinal)
+                    .in_row(y));
+            }
+        }
+        let row = data.unwrap_or(&self.filler[..]);
+        if let Err(error) = self.pixels.write_all(row) {
+            self.broken = true;
+            return Err(output_fault(error).in_band(band.ordinal).in_row(self.next_row));
+        }
+        self.delivered.pixel_bytes += self.width as u64;
+        if let Some(coverage) = self.coverage.as_mut() {
+            let mask = if data.is_some() { &self.valid_mask } else { &self.invalid_mask };
+            if let Err(error) = coverage.write_all(mask) {
                 self.broken = true;
                 return Err(output_fault(error).in_band(band.ordinal).in_row(self.next_row));
             }
-            self.delivered.pixel_bytes += self.width as u64;
-            if let Some(coverage) = self.coverage.as_mut() {
-                let mask = if data.is_some() { &self.valid_mask } else { &self.invalid_mask };
-                if let Err(error) = coverage.write_all(mask) {
-                    self.broken = true;
-                    return Err(output_fault(error).in_band(band.ordinal).in_row(self.next_row));
-                }
-                self.delivered.coverage_bytes += self.width as u64;
-            }
-            if data.is_some() {
-                self.delivered.verified_rows += 1;
-            } else {
-                self.delivered.filled_rows += 1;
-            }
-            self.next_row += 1;
+            self.delivered.coverage_bytes += self.width as u64;
         }
+        if data.is_some() {
+            self.delivered.verified_rows += 1;
+        } else {
+            self.delivered.filled_rows += 1;
+        }
+        self.next_row += 1;
         Ok(())
     }
 }
@@ -154,6 +171,36 @@ impl<W: Write, M: Write> RasterSink for PgmSink<W, M> {
             return Err(fault.clone());
         }
         self.commit(band, rect, None)
+    }
+
+    fn deliver_rows(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        rows: &[super::RowDelivery<'_>],
+    ) -> Result<(), Fault> {
+        self.position(band, rect)?;
+        if rows.len() != rect.height() as usize {
+            return Err(Fault::new(
+                ErrorKind::InvalidRaster,
+                Stage::Output,
+                "row delivery count disagrees with the band intersection",
+            )
+            .in_band(band.ordinal));
+        }
+        if self.policy == RecoveryPolicy::RequireComplete && rows.iter().any(|row| row.samples.is_none()) {
+            let fault = rows
+                .iter()
+                .find_map(|row| row.fault)
+                .cloned()
+                .unwrap_or_else(|| Fault::new(ErrorKind::IncompleteRaster, Stage::Output, "row rejected"));
+            self.broken = true;
+            return Err(fault);
+        }
+        for delivery in rows {
+            self.write_row(band, delivery.y, delivery.samples)?;
+        }
+        Ok(())
     }
 }
 
