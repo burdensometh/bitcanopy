@@ -116,7 +116,8 @@ fn audit(source: &Path, options: Reading, ordinal: Option<u32>, planes: bool) ->
             let band = event.band();
             let geometry = archive.geometry();
             let window = Rect::new(0, band.y, geometry.width(), u32::from(band.rows))?;
-            Ok(AuditReport { geometry, window, events: vec![event] })
+            let coverage_faults = archive.catalog().coverage_table().faults_in(window);
+            Ok(AuditReport { geometry, window, events: vec![event], coverage_faults })
         })
     } else {
         let rect = selection(&archive, options.window);
@@ -194,6 +195,7 @@ fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding)
         window: export.reading.window,
         fill: export.fill.unwrap_or(0),
         policy,
+        save_coverage: encoding.options.save_coverage,
         encode: encoding.options,
     };
     let result = PreparedRepack::read(&mut archive, options);

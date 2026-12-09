@@ -1,4 +1,4 @@
-use super::{checksum, BandGeometry, ErrorKind, Fault, Geometry, Stage};
+use super::{checksum, coverage_section_bytes, BandGeometry, ErrorKind, Fault, Geometry, Stage};
 
 pub const HEADER_BYTES: usize = 48;
 pub const DIRECTORY_ENTRY_BYTES: usize = 40;
@@ -7,7 +7,8 @@ pub const PLANE_DESCRIPTOR_BYTES: usize = 20;
 
 const MAGIC: &[u8; 8] = b"BITCNPY\n";
 const BAND_MAGIC: &[u8; 4] = b"BNDC";
-const VERSION: u16 = 1;
+const VERSION_1: u16 = 1;
+const VERSION_2: u16 = 2;
 
 fn u16_at(bytes: &[u8], start: usize) -> u16 {
     u16::from_le_bytes(bytes[start..start + 2].try_into().expect("wire record field"))
@@ -24,21 +25,51 @@ fn u64_at(bytes: &[u8], start: usize) -> u64 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Header {
     pub geometry: Geometry,
+    pub version: u16,
     pub directory_offset: u64,
     pub directory_size: u64,
 }
 
 impl Header {
-    pub fn new(geometry: Geometry) -> Self {
+    pub fn new(geometry: Geometry, version: u16) -> Self {
         Self {
             geometry,
+            version,
             directory_offset: HEADER_BYTES as u64,
             directory_size: u64::from(geometry.band_count()) * DIRECTORY_ENTRY_BYTES as u64,
         }
     }
 
-    pub fn payload_start(self) -> u64 {
+    pub fn version_1(geometry: Geometry) -> Self {
+        Self::new(geometry, VERSION_1)
+    }
+
+    pub fn version_2(geometry: Geometry) -> Self {
+        Self::new(geometry, VERSION_2)
+    }
+
+    pub fn has_coverage(self) -> bool {
+        self.version >= VERSION_2
+    }
+
+    pub fn directory_end(self) -> u64 {
         self.directory_offset + self.directory_size
+    }
+
+    pub fn coverage_offset(self) -> u64 {
+        self.directory_end()
+    }
+
+    pub fn coverage_size(self) -> u64 {
+        if self.has_coverage() {
+            coverage_section_bytes(self.geometry.height())
+        } else {
+            0
+        }
+    }
+
+    pub fn payload_start(self) -> u64 {
+        self.directory_end() + self.coverage_size()
     }
 
     pub fn entry_position(self, ordinal: u32) -> Option<u64> {
@@ -51,7 +82,7 @@ impl Header {
     pub fn encode(self) -> [u8; HEADER_BYTES] {
         let mut bytes = [0u8; HEADER_BYTES];
         bytes[..8].copy_from_slice(MAGIC);
-        bytes[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        bytes[8..10].copy_from_slice(&self.version.to_le_bytes());
         bytes[10..12].copy_from_slice(&(HEADER_BYTES as u16).to_le_bytes());
         bytes[12..16].copy_from_slice(&self.geometry.width().to_le_bytes());
         bytes[16..20].copy_from_slice(&self.geometry.height().to_le_bytes());
@@ -72,19 +103,20 @@ impl Header {
         if checksum(&bytes[..44]) != u32_at(bytes, 44) {
             return Err(Fault::new(ErrorKind::Checksum, Stage::Header, "header checksum differs").at(44));
         }
-        if u16_at(bytes, 8) != VERSION {
-            return Err(Fault::new(ErrorKind::UnsupportedVersion, Stage::Header, "only version 1 is supported").at(8));
+        let version = u16_at(bytes, 8);
+        if version != VERSION_1 && version != VERSION_2 {
+            return Err(Fault::new(ErrorKind::UnsupportedVersion, Stage::Header, "only versions 1 and 2 are supported").at(8));
         }
         if u16_at(bytes, 10) as usize != HEADER_BYTES || bytes[23] != 0 {
             return Err(Fault::new(ErrorKind::ReservedField, Stage::Header, "invalid header length or flags").at(10));
         }
         let geometry = Geometry::new(u32_at(bytes, 12), u32_at(bytes, 16), bytes[22], u16_at(bytes, 20))?;
-        let expected = Self::new(geometry);
+        let expected = Self::new(geometry, version);
         if u32_at(bytes, 24) != geometry.band_count() {
             return Err(Fault::new(ErrorKind::Dimensions, Stage::Header, "band count disagrees with height").at(24));
         }
         if u64_at(bytes, 28) != expected.directory_offset || u64_at(bytes, 36) != expected.directory_size {
-            return Err(Fault::new(ErrorKind::PlaneLayout, Stage::Header, "version 1 requires a fixed front directory").at(28));
+            return Err(Fault::new(ErrorKind::PlaneLayout, Stage::Header, "fixed front directory required").at(28));
         }
         Ok(expected)
     }

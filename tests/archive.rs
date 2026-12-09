@@ -7,7 +7,7 @@ use bitcanopy::raster::{
 };
 use bitcanopy::{
     encode, Archive, Compression, DecodeOptions, EncodeOptions, ErrorKind, Limits, Raster, Rect,
-    RowCoverage, Stage,
+    RowCoverage, RowProvenance, Stage,
 };
 
 fn reference() -> Raster {
@@ -269,9 +269,193 @@ fn image_and_coverage_never_treat_fill_as_verified() {
     assert!(canvas.require_complete().is_err());
     use bitcanopy::raster::RasterSink;
     let band = bitcanopy::Geometry::new(3, 2, 3, 1).unwrap().band(1).unwrap();
-    canvas.verified(band, canvas.window(), &[5, 5]).unwrap();
+    canvas.verified(band, canvas.window(), &[5, 5], &[bitcanopy::RowProvenance::Known]).unwrap();
     assert_eq!(canvas.sample(1, 1), Some(5));
     assert!(canvas.require_complete().is_ok());
+    assert!(canvas.require_original().is_ok());
+}
+
+/// Build a two-band archive whose middle rows are lost, so the source canvas
+/// has a hole. The saved coverage then marks those rows as unavailable.
+fn holey_source() -> (Raster, Vec<u8>, Rect) {
+    let image = reference();
+    let mut bytes = Cursor::new(Vec::new());
+    let options = EncodeOptions { band_rows: 2, compression: Compression::Raw, ..EncodeOptions::default() };
+    encode(&image, &mut bytes, options).unwrap();
+    let mut archive_bytes = bytes.into_inner();
+    // Damage the directory entry of the second band so it becomes unaddressable.
+    archive_bytes[48 + 40] ^= 1;
+    let window = Rect::new(0, 0, 13, 7).unwrap();
+    (image, archive_bytes, window)
+}
+
+#[test]
+fn saving_coverage_keeps_unknown_rows_distinguishable_after_reband() {
+    let (image, bytes, window) = holey_source();
+    let mut source = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+
+    // Extract with fill 6; the damaged band 1 (rows 2..4) cannot be resolved.
+    let recovered = source.extract(window, 6).unwrap();
+    assert!(recovered.audit.events.iter().any(|event| event.fault().is_some()));
+    for y in 0..7 {
+        if (2..4).contains(&y) {
+            assert_eq!(recovered.image.sample(0, y), None);
+            assert_eq!(recovered.image.provenance_at(y), Some(RowProvenance::Unknown));
+        } else {
+            assert_eq!(recovered.image.sample(0, y), image.pixel(0, y));
+            assert_eq!(recovered.image.provenance_at(y), Some(RowProvenance::Known));
+        }
+    }
+
+    // Crop a window across the hole and reband. The new archive must persist
+    // the unknown rows, not silently turn fill bytes into original samples.
+    let crop = Rect::new(2, 1, 9, 5).unwrap();
+    let repack = PreparedRepack::read(&mut source, RepackOptions {
+        window: Some(crop),
+        fill: 6,
+        policy: RecoveryPolicy::FillHoles,
+        save_coverage: true,
+        encode: EncodeOptions { band_rows: 3, ..EncodeOptions::default() },
+    }).unwrap();
+    let mut output = Cursor::new(Vec::new());
+    let report = repack.encode_into(&mut output).unwrap();
+    assert_eq!(report.version, 2);
+    assert!(report.coverage_bytes > 0);
+
+    let mut converted = Archive::open(Cursor::new(output.into_inner()), DecodeOptions::default()).unwrap();
+    assert!(converted.catalog().has_coverage());
+    let crop_recovered = converted.extract(converted.geometry().full_rect(), 0).unwrap();
+    assert!(crop_recovered.audit.is_clean(), "a clean source band layout should carry no faults");
+    // Cropping rows 1..6 keeps source rows 3..4 (crop-local rows 2..3) unknown.
+    for local in 0..5 {
+        let source_y = 1 + local;
+        let expect_original = !(2..4).contains(&source_y);
+        let row = &crop_recovered.image.provenance()[local as usize];
+        assert_eq!(row.is_known(), expect_original, "local row {local}");
+        if expect_original {
+            assert_eq!(crop_recovered.image.sample(0, local), image.pixel(2, source_y));
+        } else {
+            assert_eq!(crop_recovered.image.sample(0, local), None);
+        }
+    }
+
+    // Re-splitting the saved samples into bands again yields the same pixels.
+    let mut rebanded = Cursor::new(Vec::new());
+    let repack2 = PreparedRepack::read(&mut converted, RepackOptions {
+        window: None,
+        fill: 0,
+        policy: RecoveryPolicy::FillHoles,
+        save_coverage: true,
+        encode: EncodeOptions { band_rows: 2, ..EncodeOptions::default() },
+    }).unwrap();
+    let report2 = repack2.encode_into(&mut rebanded).unwrap();
+    assert_eq!(report2.version, 2);
+    let mut third = Archive::open(Cursor::new(rebanded.into_inner()), DecodeOptions::default()).unwrap();
+    let third_recovered = third.extract(third.geometry().full_rect(), 0).unwrap();
+    for local in 0..5 {
+        assert_eq!(
+            third_recovered.image.provenance()[local as usize],
+            crop_recovered.image.provenance()[local as usize],
+            "provenance survives another banding split, local row {local}",
+        );
+        assert_eq!(
+            third_recovered.image.pixels()[local as usize * 9..(local as usize + 1) * 9],
+            crop_recovered.image.pixels()[local as usize * 9..(local as usize + 1) * 9],
+        );
+    }
+}
+
+#[test]
+fn damaged_coverage_reports_unconfirmed_rows_but_still_reads_pixels() {
+    let image = reference();
+    let options = EncodeOptions {
+        band_rows: 2,
+        compression: Compression::Raw,
+        save_coverage: true,
+        ..EncodeOptions::default()
+    };
+    let mut file = Cursor::new(Vec::new());
+    let report = encode(&image, &mut file, options).unwrap();
+    assert_eq!(report.version, 2);
+    let mut bytes = file.into_inner();
+    // Corrupt the checksum of one stored coverage record on row 4.
+    let table_start = 48 + u64::from(report.geometry.band_count()) * 40;
+    bytes[table_start as usize + 4 * 5 + 1] ^= 0xff;
+
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    assert!(opened.catalog().has_coverage());
+    let window = Rect::new(0, 3, 13, 3).unwrap();
+    let recovered = opened.extract(window, 0).unwrap();
+    // Band data is intact, so pixels are still published; only provenance is lost.
+    assert!(recovered.audit.events.iter().all(|event| event.fault().is_none()));
+    assert!(!recovered.audit.is_clean());
+    let faults = &recovered.audit.coverage_faults;
+    assert_eq!(faults.len(), 1);
+    assert_eq!((faults[0].start, faults[0].end), (4, 5));
+    assert_eq!(faults[0].fault.kind, ErrorKind::Coverage);
+    assert_eq!(faults[0].fault.stage, Stage::Coverage);
+    // The unconfirmed row cannot claim to be an original sample...
+    assert_eq!(recovered.image.provenance_at(4), Some(RowProvenance::Unconfirmed));
+    assert_eq!(recovered.image.sample(0, 4), None);
+    // ...while the intact rows still decode to the exact original values.
+    for y in [3, 5] {
+        assert_eq!(recovered.image.provenance_at(y), Some(RowProvenance::Known));
+        for x in 0..13 {
+            assert_eq!(recovered.image.sample(x, y), image.pixel(x, y));
+        }
+    }
+    // The pixel bytes themselves remain readable even on the unconfirmed row.
+    let row = &recovered.image.pixels()[(4 - 3) as usize * 13..(4 - 3 + 1) as usize * 13];
+    assert_eq!(row, image.row(4).unwrap());
+}
+
+#[test]
+fn complete_version_1_archives_are_read_as_fully_known() {
+    let image = reference();
+    let mut file = Cursor::new(Vec::new());
+    let report = encode(&image, &mut file, EncodeOptions { band_rows: 3, ..EncodeOptions::default() }).unwrap();
+    assert_eq!(report.version, 1);
+    assert_eq!(report.coverage_bytes, 0);
+    let mut opened = Archive::open(Cursor::new(file.into_inner()), DecodeOptions::default()).unwrap();
+    assert!(!opened.catalog().has_coverage());
+    let recovered = opened.extract(opened.geometry().full_rect(), 0).unwrap();
+    assert!(recovered.audit.is_clean());
+    assert!(recovered.image.provenance().iter().all(|state| state.is_known()));
+}
+
+#[test]
+fn compare_skips_placeholder_rows_instead_of_reporting_them_as_mismatches() {
+    // Repack a source with a lost band, filling the hole, into a v2 archive.
+    let (image, bytes, _) = holey_source();
+    let mut source = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let staged = PreparedRepack::read(&mut source, RepackOptions {
+        fill: 7,
+        policy: RecoveryPolicy::FillHoles,
+        save_coverage: true,
+        encode: EncodeOptions { band_rows: 3, ..EncodeOptions::default() },
+        ..RepackOptions::default()
+    }).unwrap();
+    let mut file = Cursor::new(Vec::new());
+    staged.encode_into(&mut file).unwrap();
+    let mut converted = Archive::open(Cursor::new(file.into_inner()), DecodeOptions::default()).unwrap();
+    let rows_unknown: Vec<u32> = (0..7).filter(|&y| {
+        converted.catalog().coverage_table().provenance_at(y).is_some_and(|s| !s.is_known())
+    }).collect();
+    assert_eq!(rows_unknown, vec![2, 3]);
+
+    let mut pgm = Vec::new();
+    bitcanopy::raster::write_pgm(&mut pgm, &image).unwrap();
+    let mut sink = CompareSink::open(
+        Cursor::new(pgm), converted.geometry(), converted.geometry().full_rect(), 8, Limits::default(),
+    ).unwrap();
+    converted.visit_window(converted.geometry().full_rect(), &mut sink).unwrap();
+    let report = sink.finish().unwrap();
+    // Rows 2 and 3 are placeholders, so they are skipped rather than compared.
+    assert_eq!(report.not_original, 2 * 13);
+    assert_eq!(report.unavailable, 0);
+    assert!(!report.exact());
+    // The corrected original rows still match exactly.
+    assert_eq!(report.different, 0);
 }
 
 fn band_start(bytes: &[u8], index: usize) -> usize {

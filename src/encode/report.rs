@@ -49,8 +49,10 @@ impl WrittenBand {
 #[derive(Debug, Clone)]
 pub struct EncodeReport {
     pub geometry: Geometry,
+    pub version: u16,
     pub archive_bytes: u64,
     pub directory_bytes: u64,
+    pub coverage_bytes: u64,
     pub codec_totals: CodecTotals,
     pub workspace_peak: u64,
     pub sampled_rows: u64,
@@ -62,8 +64,9 @@ impl EncodeReport {
         let size = self.geometry;
         writeln!(
             writer,
-            "size={}x{} depth={} band_rows={} bands={} archive_bytes={} directory_bytes={}",
-            size.width(), size.height(), size.depth(), size.band_rows(), self.bands.len(), self.archive_bytes, self.directory_bytes,
+            "size={}x{} depth={} band_rows={} bands={} version={} archive_bytes={} directory_bytes={} coverage_bytes={}",
+            size.width(), size.height(), size.depth(), size.band_rows(), self.bands.len(), self.version,
+            self.archive_bytes, self.directory_bytes, self.coverage_bytes,
         )?;
         writeln!(
             writer,

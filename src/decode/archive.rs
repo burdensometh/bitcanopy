@@ -1,7 +1,7 @@
 use std::io::{Read, Seek};
 
 use crate::directory::{Catalog, SlotStatus, Source};
-use crate::format::{BandGeometry, BandRange, ErrorKind, Fault, Geometry, Rect, Stage};
+use crate::format::{BandGeometry, BandRange, ErrorKind, Fault, Geometry, Rect, RowProvenance, Stage};
 use crate::meter::{Limits, Meter, Metrics};
 use crate::raster::{Canvas, RasterSink, Recovered};
 
@@ -63,7 +63,8 @@ impl<R: Read + Seek> Archive<R> {
             };
             events.push(event);
         }
-        Ok(AuditReport { geometry: self.geometry(), window, events })
+        let coverage_faults = self.catalog.coverage_table().faults_in(window);
+        Ok(AuditReport { geometry: self.geometry(), window, events, coverage_faults })
     }
 
     pub fn audit_band(&mut self, ordinal: u32) -> Result<BandEvent, Fault> {
@@ -71,6 +72,15 @@ impl<R: Read + Seek> Archive<R> {
         match self.decode(ordinal, None)? {
             Attempt::Verified(decoded) => Ok(BandEvent::Verified(decoded.report)),
             Attempt::Rejected(fault) => Ok(BandEvent::Rejected { band, fault }),
+        }
+    }
+
+    /// Provenance recorded for band rows `start..end`. A row that overlaps a
+    /// damaged coverage record is `Unconfirmed`.
+    fn provenance_for(&self, start: u32, end: u32, buffer: &mut Vec<RowProvenance>) {
+        buffer.clear();
+        for y in start..end {
+            buffer.push(self.catalog.coverage_table().provenance_at(y).unwrap_or(RowProvenance::Known));
         }
     }
 
@@ -94,14 +104,17 @@ impl<R: Read + Seek> Archive<R> {
         let mut events = Vec::new();
         reserve_events(&mut events, plan.range())?;
         let items = plan.owned_items()?;
+        let mut provenance = Vec::new();
         for item in items {
             let band = item.band;
             let region = item.region;
-            let event = match self.decode(band.ordinal, Some(region))? {
+            self.provenance_for(region.y(), region.bottom(), &mut provenance);
+            let outcome = self.decode(band.ordinal, Some(region))?;
+            let event = match outcome {
                 Attempt::Verified(decoded) => {
                     let (report, output) = decoded.into_parts();
                     let (zone, samples) = output.expect("decode with a region stages its output");
-                    sink.verified(band, zone, &samples)?;
+                    sink.verified(band, zone, &samples, &provenance)?;
                     BandEvent::Verified(report)
                 }
                 Attempt::Rejected(fault) => {
@@ -111,7 +124,8 @@ impl<R: Read + Seek> Archive<R> {
             };
             events.push(event);
         }
-        Ok(AuditReport { geometry, window, events })
+        let coverage_faults = self.catalog.coverage_table().faults_in(window);
+        Ok(AuditReport { geometry, window, events, coverage_faults })
     }
 
     fn band_geometry(&self, ordinal: u32) -> Result<BandGeometry, Fault> {

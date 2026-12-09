@@ -1,6 +1,9 @@
 use std::io::{Seek, SeekFrom, Write};
 
-use crate::format::{checksum, BandGeometry, Entry, ErrorKind, Fault, Geometry, Header, Stage, HEADER_BYTES};
+use crate::format::{
+    checksum, encode_row, BandGeometry, Entry, ErrorKind, Fault, Geometry, Header, RowProvenance,
+    Stage, COVERAGE_ROW_BYTES, HEADER_BYTES,
+};
 use crate::meter::Limits;
 use crate::raster::SampleRows;
 
@@ -29,6 +32,9 @@ pub struct EncodeOptions {
     pub compression: Compression,
     pub band_order: LayoutOrder,
     pub plane_order: LayoutOrder,
+    /// Persist per-row provenance in a version 2 archive. Without this the
+    /// archive is version 1 and every stored sample is implicitly original.
+    pub save_coverage: bool,
     pub limits: Limits,
 }
 
@@ -39,6 +45,7 @@ impl Default for EncodeOptions {
             compression: Compression::Adaptive,
             band_order: LayoutOrder::Forward,
             plane_order: LayoutOrder::Forward,
+            save_coverage: false,
             limits: Limits::default(),
         }
     }
@@ -65,6 +72,7 @@ pub(super) struct ArchiveWriter<'a, W> {
     options: EncodeOptions,
     storage: Destination<'a, W>,
     bands: Vec<WrittenBand>,
+    provenance: Vec<RowProvenance>,
     totals: CodecTotals,
     workspace_peak: u64,
     sampled_rows: u64,
@@ -72,7 +80,11 @@ pub(super) struct ArchiveWriter<'a, W> {
 
 impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
     pub(super) fn new(writer: &'a mut W, geometry: Geometry, options: EncodeOptions) -> Result<Self, Fault> {
-        let header = Header::new(geometry);
+        let header = if options.save_coverage {
+            Header::version_2(geometry)
+        } else {
+            Header::version_1(geometry)
+        };
         let band_count = geometry.band_count();
         options.limits.check_directory(band_count)?;
         options.limits.check_archive(header.payload_start())?;
@@ -80,12 +92,21 @@ impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
         bands.try_reserve_exact(band_count as usize).map_err(|_| {
             Fault::allocation(Stage::Encode, band_count as usize * std::mem::size_of::<WrittenBand>())
         })?;
+        let mut provenance = Vec::new();
+        if options.save_coverage {
+            let height = geometry.height() as usize;
+            provenance.try_reserve_exact(height).map_err(|_| {
+                Fault::allocation(Stage::Encode, height * std::mem::size_of::<RowProvenance>())
+            })?;
+            provenance.resize(height, RowProvenance::Known);
+        }
         let storage = Destination::prepare(writer, header)?;
         Ok(Self {
             geometry,
             options,
             storage,
             bands,
+            provenance,
             totals: CodecTotals::default(),
             workspace_peak: 0,
             sampled_rows: 0,
@@ -104,6 +125,18 @@ impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
         })?;
         let limits = Limits { max_stage_bytes, ..options.limits };
         let built = build(source, self.geometry, band, options.compression, options.plane_order, limits)?;
+        if options.save_coverage {
+            for y in band.y..band.end() {
+                // An unconfirmed row may be an original sample or a placeholder;
+                // since a saved record can only assert one or the other, persist
+                // it as unavailable so no downstream reader treats it as original.
+                let state = match source.provenance(y) {
+                    RowProvenance::Known => RowProvenance::Known,
+                    RowProvenance::Unknown | RowProvenance::Unconfirmed => RowProvenance::Unknown,
+                };
+                self.provenance[y as usize] = state;
+            }
+        }
         let entry = Entry {
             band,
             offset: self.storage.end,
@@ -133,11 +166,18 @@ impl<'a, W: Write + Seek> ArchiveWriter<'a, W> {
             return Err(Fault::new(ErrorKind::IncompleteRaster, Stage::Encode, "archive did not receive one band per slot"));
         }
         let directory_bytes = self.storage.header.directory_size;
-        let archive_bytes = self.storage.finalize(self.bands.iter().map(|band| band.entry))?;
+        let coverage_bytes = self.storage.header.coverage_size();
+        let version = self.storage.header.version;
+        let archive_bytes = self.storage.finalize(
+            self.bands.iter().map(|band| band.entry),
+            if self.options.save_coverage { Some(&self.provenance[..]) } else { None },
+        )?;
         Ok(EncodeReport {
             geometry: self.geometry,
+            version,
             archive_bytes,
             directory_bytes,
+            coverage_bytes,
             codec_totals: self.totals,
             workspace_peak: self.workspace_peak,
             sampled_rows: self.sampled_rows,
@@ -172,11 +212,25 @@ impl<'a, W: Write + Seek> Destination<'a, W> {
         Ok(())
     }
 
-    fn finalize(self, entries: impl Iterator<Item = Entry>) -> Result<u64, Fault> {
+    fn finalize(
+        self,
+        entries: impl Iterator<Item = Entry>,
+        provenance: Option<&[RowProvenance]>,
+    ) -> Result<u64, Fault> {
         seek_to(self.writer, HEADER_BYTES as u64)?;
         for entry in entries {
             self.writer.write_all(&entry.encode())
                 .map_err(|error| output_fault(error).in_band(entry.band.ordinal))?;
+        }
+        if let Some(provenance) = provenance {
+            let mut records = Vec::new();
+            records.try_reserve(provenance.len() * COVERAGE_ROW_BYTES as usize)
+                .map_err(|_| Fault::allocation(Stage::Encode, provenance.len() * COVERAGE_ROW_BYTES as usize))?;
+            for &state in provenance {
+                records.extend_from_slice(&encode_row(state));
+            }
+            self.writer.write_all(&records)
+                .map_err(|error| output_fault(error).at(self.header.directory_end()))?;
         }
         seek_to(self.writer, 0)?;
         self.writer.write_all(&self.header.encode()).map_err(output_fault)?;

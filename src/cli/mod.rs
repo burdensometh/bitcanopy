@@ -21,11 +21,13 @@ Usage:
   bitcanopy repack <archive.btc> <output.btc> [extraction and encoding options]
 
 Encoding options: --band-rows n, --codec adaptive|raw|zero-runs|xor-runs,
-  --band-order forward|reverse, --plane-order forward|reverse, --details
+  --band-order forward|reverse, --plane-order forward|reverse,
+  --save-coverage (write version 2 per-row provenance), --details
   pack and pack-masks: --stream for forward row input
 Extraction options: --window x,y,w,h, --coverage <coverage.pgm>, --fill n, --metrics
   extract: --strict, --stream
-  repack rejects holes unless --fill is supplied
+  repack rejects holes unless --fill is supplied; it saves coverage
+  automatically while any unavailable or unconfirmed row remains
 Budget options: --max-input-bytes n, --max-plane-rows n, --max-row-packets n,
   --max-row-cache-bytes n, --max-stage-bytes n, --max-output-pixels n,
   --max-archive-bytes n, --max-directory-entries n, --max-band-bytes n

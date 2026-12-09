@@ -165,7 +165,11 @@ pub fn write_coverage_pgm(mut writer: impl Write, canvas: &Canvas) -> Result<(),
     buffer.resize(width, 0);
     let mut previous = 0;
     for (y, &coverage) in canvas.coverage().iter().enumerate() {
-        let value = u8::from(coverage.is_verified());
+        // One means the row's bytes are verified original samples. Placeholders
+        // (rows the source marked unavailable) and unconfirmed rows read zero,
+        // so a consumer cannot mistake a fill byte for an original value.
+        let original = canvas.provenance()[y].is_known();
+        let value = u8::from(coverage.is_verified() && original);
         if value != previous {
             buffer.fill(value);
             previous = value;

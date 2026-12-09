@@ -7,7 +7,9 @@ use crate::format::{
 use crate::meter::{InputKind, Meter};
 
 use super::layout::Layout;
-use super::{CoverageSummary, DirectorySummary, LayoutGap, PhysicalSpan, Source, WindowPlan};
+use super::{
+    CoverageSummary, CoverageTable, DirectorySummary, LayoutGap, PhysicalSpan, Source, WindowPlan,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlotStatus {
@@ -45,6 +47,7 @@ pub struct Catalog {
     spans: Vec<PhysicalSpan>,
     gaps: Vec<LayoutGap>,
     coverage: CoverageSummary,
+    provenance: CoverageTable,
     source_length: u64,
 }
 
@@ -63,6 +66,7 @@ impl Catalog {
         for ordinal in 0..count {
             slots.push(read_slot(source, meter, header, ordinal)?);
         }
+        let provenance = CoverageTable::read(source, meter, header)?;
         let layout = Layout::from_entries(
             slots.iter().filter_map(DirectorySlot::entry),
             slots.len(),
@@ -74,15 +78,31 @@ impl Catalog {
             slots[ordinal as usize].status = SlotStatus::Unavailable(fault);
         }
         spans.retain(|span| slots[span.ordinal as usize].entry().is_some());
-        Ok(Self { header, slots, spans, gaps, coverage, source_length })
+        Ok(Self { header, slots, spans, gaps, coverage, provenance, source_length })
     }
 
     pub fn geometry(&self) -> Geometry {
         self.header.geometry
     }
 
+    pub fn version(&self) -> u16 {
+        self.header.version
+    }
+
+    pub fn has_coverage(&self) -> bool {
+        self.header.has_coverage()
+    }
+
+    pub fn coverage_table(&self) -> &CoverageTable {
+        &self.provenance
+    }
+
     pub fn directory_size(&self) -> u64 {
         self.header.directory_size
+    }
+
+    pub fn coverage_bytes(&self) -> u64 {
+        self.header.coverage_size()
     }
 
     pub fn payload_start(&self) -> u64 {

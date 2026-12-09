@@ -1,13 +1,15 @@
-# Version 1
+# Versions 1 and 2
 
 Integers are unsigned little endian. Checksums are CRC-32/ISO-HDLC over the indicated byte range, excluding the checksum field unless stated otherwise. Pixel coordinates are zero-based, with x increasing across a row and y increasing through the file's logical bands.
+
+Version 1 has no coverage section and every stored sample is implicitly original. Version 2 inserts a per-row coverage section between the directory and the payload. Both versions share the header, directory, and band records below; the only differences are the version number, the payload start, and the optional coverage section.
 
 ## Archive header (48 bytes)
 
 | Offset | Size | Field |
 | ---: | ---: | --- |
 | 0 | 8 | ASCII BITCNPY followed by LF |
-| 8 | 2 | Version, 1 |
+| 8 | 2 | Version, 1 or 2 |
 | 10 | 2 | Header length, 48 |
 | 12 | 4 | Width |
 | 16 | 4 | Height |
@@ -19,7 +21,7 @@ Integers are unsigned little endian. Checksums are CRC-32/ISO-HDLC over the indi
 | 36 | 8 | Directory byte length, band count × 40 |
 | 44 | 4 | Checksum over preceding 44 bytes |
 
-Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 and 1,024 rows. The last band may be smaller.
+Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 and 1,024 rows. The last band may be smaller. In version 1 the payload begins right after the directory; in version 2 it begins after the directory and the coverage section.
 
 ## Directory slot (40 bytes)
 
@@ -36,6 +38,19 @@ Each axis is between 1 and 65,535 inclusive. The nominal band size is between 1 
 | 36 | 4 | Checksum over preceding 36 bytes |
 
 Directory entries appear at their ordinal regardless of physical band order. Entries must point into the payload after the fixed directory. Entries in an overlapping group have ambiguous ownership and are unavailable. The reader continues with other entries. Archive and band length are subject to decoder limits.
+
+## Coverage section (version 2 only)
+
+Immediately after the directory, version 2 stores exactly `height` fixed 5-byte records, one per logical raster row in ascending order. Each record has:
+
+| Offset | Size | Field |
+| ---: | ---: | --- |
+| 0 | 1 | Provenance flag, 1 original, 0 unavailable |
+| 1 | 4 | Checksum over the flag byte |
+
+A flag of 1 asserts that the band data for that row holds original samples. A flag of 0 asserts the row was unavailable at save time, so its stored bytes are placeholders (normally the caller's fill value). The coverage section lets a downstream reader that receives only the archive tell original samples and placeholders apart, and crop or re-band while preserving that distinction per row.
+
+A record with a bad checksum, an unknown flag, a truncated record, or a coverage section that runs past the end of the file is not usable. The affected rows are reported as unconfirmed coverage ranges. Their pixel bytes remain readable and band integrity is judged independently, but the archive cannot assert whether those samples are original. Other rows keep their recorded provenance, and the rest of the archive decodes normally. Version 1 archives have no coverage section and every row is treated as original.
 
 ## Band prefix and plane table
 

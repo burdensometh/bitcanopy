@@ -1,7 +1,7 @@
 use std::fmt;
 use std::io::Write;
 
-use crate::format::{BandGeometry, ErrorKind, Fault, Rect, Stage};
+use crate::format::{BandGeometry, ErrorKind, Fault, Rect, RowProvenance, Stage};
 
 use super::{RasterSink, RowCoverage};
 
@@ -123,9 +123,19 @@ impl CoverageLog {
 }
 
 impl RasterSink for CoverageLog {
-    fn verified(&mut self, band: BandGeometry, rect: Rect, samples: &[u8]) -> Result<(), Fault> {
+    fn verified(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        samples: &[u8],
+        provenance: &[RowProvenance],
+    ) -> Result<(), Fault> {
         if samples.len() as u64 != rect.pixels() {
             return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Assemble, "coverage event has a short sample region")
+                .in_band(band.ordinal));
+        }
+        if provenance.len() != rect.height() as usize {
+            return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Assemble, "coverage event has a short provenance region")
                 .in_band(band.ordinal));
         }
         self.record(band, rect, RowCoverage::Verified(band.ordinal))

@@ -1,10 +1,17 @@
-use crate::format::{ErrorKind, Fault, Geometry, Rect, Stage};
+use crate::format::{ErrorKind, Fault, Geometry, Rect, RowProvenance, Stage};
 
 pub trait SampleRows {
     fn width(&self) -> u32;
     fn height(&self) -> u32;
     fn depth(&self) -> u8;
     fn row(&self, y: u32) -> Result<&[u8], Fault>;
+
+    /// Provenance of the stored sample bytes on row `y`. Plain in-memory
+    /// rasters are original data, so the default is `Known`. A `Canvas` built
+    /// from a partially unavailable archive overrides this per row.
+    fn provenance(&self, _y: u32) -> RowProvenance {
+        RowProvenance::Known
+    }
 
     fn geometry(&self, band_rows: u16) -> Result<Geometry, Fault> {
         Geometry::new(self.width(), self.height(), self.depth(), band_rows)
@@ -120,6 +127,10 @@ impl<S: SampleRows> SampleRows for RasterView<'_, S> {
         row.get(self.window.x() as usize..self.window.right() as usize).ok_or_else(|| {
             Fault::new(ErrorKind::InvalidRaster, Stage::SourceRaster, "source provided a short row").in_row(y)
         })
+    }
+
+    fn provenance(&self, y: u32) -> RowProvenance {
+        self.source.provenance(self.window.y() + y)
     }
 }
 

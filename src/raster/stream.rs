@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use crate::format::{BandGeometry, ErrorKind, Fault, Rect, Stage};
+use crate::format::{BandGeometry, ErrorKind, Fault, Rect, RowProvenance, Stage};
 use crate::meter::Limits;
 
 use super::{capacity_fault, validate_depth, RasterSink, RecoveryPolicy};
@@ -23,6 +23,9 @@ pub struct PgmSink<W, M> {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DeliveryStats {
     pub verified_rows: u32,
+    /// Rows delivered as bytes whose stored samples are placeholders
+    /// (`Known` provenance absent).
+    pub placeholder_rows: u32,
     pub filled_rows: u32,
     pub pixel_bytes: u64,
     pub coverage_bytes: u64,
@@ -102,7 +105,7 @@ impl<W: Write, M: Write> PgmSink<W, M> {
         Ok(())
     }
 
-    fn commit(&mut self, band: BandGeometry, region: Rect, data: Option<&[u8]>) -> Result<(), Fault> {
+    fn commit(&mut self, band: BandGeometry, region: Rect, data: Option<&[u8]>, original: Option<&[bool]>) -> Result<(), Fault> {
         self.position(band, region)?;
         if let Some(data) = data {
             if data.len() as u64 != region.pixels() {
@@ -117,6 +120,7 @@ impl<W: Write, M: Write> PgmSink<W, M> {
         for index in 0..region.height() as usize {
             let start = index * self.width;
             let row = data.map_or(&self.filler[..], |bytes| &bytes[start..start + self.width]);
+            let is_original = original.map(|flags| flags[index]).unwrap_or(data.is_some());
             let result = self.pixels.write_all(row);
             if let Err(error) = result {
                 self.broken = true;
@@ -124,15 +128,17 @@ impl<W: Write, M: Write> PgmSink<W, M> {
             }
             self.delivered.pixel_bytes += self.width as u64;
             if let Some(coverage) = self.coverage.as_mut() {
-                let mask = if data.is_some() { &self.valid_mask } else { &self.invalid_mask };
+                let mask = if is_original { &self.valid_mask } else { &self.invalid_mask };
                 if let Err(error) = coverage.write_all(mask) {
                     self.broken = true;
                     return Err(output_fault(error).in_band(band.ordinal).in_row(self.next_row));
                 }
                 self.delivered.coverage_bytes += self.width as u64;
             }
-            if data.is_some() {
+            if is_original {
                 self.delivered.verified_rows += 1;
+            } else if data.is_some() {
+                self.delivered.placeholder_rows += 1;
             } else {
                 self.delivered.filled_rows += 1;
             }
@@ -143,8 +149,19 @@ impl<W: Write, M: Write> PgmSink<W, M> {
 }
 
 impl<W: Write, M: Write> RasterSink for PgmSink<W, M> {
-    fn verified(&mut self, band: BandGeometry, rect: Rect, samples: &[u8]) -> Result<(), Fault> {
-        self.commit(band, rect, Some(samples))
+    fn verified(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        samples: &[u8],
+        provenance: &[RowProvenance],
+    ) -> Result<(), Fault> {
+        if provenance.len() != rect.height() as usize {
+            return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Output, "delivered provenance count differs from region")
+                .in_band(band.ordinal));
+        }
+        let original: Vec<bool> = provenance.iter().map(|state| state.is_known()).collect();
+        self.commit(band, rect, Some(samples), Some(&original))
     }
 
     fn rejected(&mut self, band: BandGeometry, rect: Rect, fault: &Fault) -> Result<(), Fault> {
@@ -153,7 +170,7 @@ impl<W: Write, M: Write> RasterSink for PgmSink<W, M> {
             self.broken = true;
             return Err(fault.clone());
         }
-        self.commit(band, rect, None)
+        self.commit(band, rect, None, None)
     }
 }
 

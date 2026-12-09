@@ -1,6 +1,6 @@
 use std::io::Write;
 
-use crate::format::{BandGeometry, Codec, Entry, ErrorKind, Fault, Geometry, Rect};
+use crate::format::{BandGeometry, Codec, CoverageFault, Entry, ErrorKind, Fault, Geometry, Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlaneReport {
@@ -71,6 +71,9 @@ pub struct AuditReport {
     pub geometry: Geometry,
     pub window: Rect,
     pub events: Vec<BandEvent>,
+    /// Coverage records overlapping the window that could not be validated.
+    /// Pixels on those rows stay readable but cannot be confirmed as original.
+    pub coverage_faults: Vec<CoverageFault>,
 }
 
 impl AuditReport {
@@ -83,7 +86,7 @@ impl AuditReport {
     }
 
     pub fn is_clean(&self) -> bool {
-        self.events.iter().all(|event| event.fault().is_none())
+        self.events.iter().all(|event| event.fault().is_none()) && self.coverage_faults.is_empty()
     }
 
     pub fn faults(&self) -> impl Iterator<Item = &Fault> {
@@ -92,6 +95,12 @@ impl AuditReport {
 
     pub fn faults_of_kind(&self, kind: ErrorKind) -> impl Iterator<Item = &Fault> {
         self.faults().filter(move |fault| fault.kind == kind)
+    }
+
+    /// Total rows on which the archive cannot confirm whether bytes are
+    /// original samples.
+    pub fn unconfirmed_rows(&self) -> u32 {
+        self.coverage_faults.iter().map(CoverageFault::rows).sum()
     }
 
     pub fn write_report(&self, mut writer: impl Write, include_planes: bool) -> std::io::Result<()> {
@@ -113,6 +122,13 @@ impl AuditReport {
                     writeln!(writer, "band={} rows={}..{} rejected {}", band.ordinal, band.y, band.end(), fault)?;
                 }
             }
+        }
+        for fault in &self.coverage_faults {
+            writeln!(
+                writer,
+                "rows={}..{} coverage-unconfirmed {}",
+                fault.start, fault.end, fault.fault,
+            )?;
         }
         Ok(())
     }

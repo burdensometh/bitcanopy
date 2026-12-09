@@ -1,6 +1,6 @@
 use std::io::{BufRead, Write};
 
-use crate::format::{BandGeometry, ErrorKind, Fault, Geometry, Rect, Stage};
+use crate::format::{BandGeometry, ErrorKind, Fault, Geometry, Rect, RowProvenance, Stage};
 use crate::meter::Limits;
 
 use super::{
@@ -28,13 +28,19 @@ pub struct CompareReport {
     pub compared: u64,
     pub different: u64,
     pub unavailable: u64,
+    /// Samples skipped because their stored bytes are placeholders or
+    /// unconfirmed rather than original values.
+    pub not_original: u64,
     pub details: Vec<SampleMismatch>,
     coverage: CoverageLog,
 }
 
 impl CompareReport {
     pub fn exact(&self) -> bool {
-        self.different == 0 && self.unavailable == 0 && self.compared == self.window.pixels()
+        self.different == 0
+            && self.unavailable == 0
+            && self.not_original == 0
+            && self.compared == self.window.pixels()
     }
 
     pub fn matches_where_available(&self) -> bool {
@@ -48,8 +54,8 @@ impl CompareReport {
     pub fn write_report(&self, mut writer: impl Write) -> std::io::Result<()> {
         writeln!(
             writer,
-            "window={} compared={} mismatches={} unavailable_samples={} shown_mismatches={}",
-            self.window, self.compared, self.different, self.unavailable, self.details.len()
+            "window={} compared={} mismatches={} unavailable_samples={} not_original_samples={} shown_mismatches={}",
+            self.window, self.compared, self.different, self.unavailable, self.not_original, self.details.len()
         )?;
         for sample in &self.details {
             writeln!(
@@ -123,6 +129,7 @@ impl<R: BufRead> CompareSink<R> {
                 compared: 0,
                 different: 0,
                 unavailable: 0,
+                not_original: 0,
                 details,
                 coverage: CoverageLog::new(window),
             },
@@ -203,16 +210,34 @@ impl<R: BufRead> CompareSink<R> {
 }
 
 impl<R: BufRead> RasterSink for CompareSink<R> {
-    fn verified(&mut self, band: BandGeometry, rect: Rect, samples: &[u8]) -> Result<(), Fault> {
+    fn verified(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        samples: &[u8],
+        provenance: &[RowProvenance],
+    ) -> Result<(), Fault> {
         self.check_region(band, rect)?;
         if samples.len() as u64 != rect.pixels() {
             return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Assemble, "sample region length is incorrect")
                 .in_band(band.ordinal));
         }
-        for (offset, row) in samples.chunks_exact(rect.width() as usize).enumerate() {
-            self.compare_row(rect.y() + offset as u32, band.ordinal, row)?;
+        if provenance.len() != rect.height() as usize {
+            return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Assemble, "provenance region length is incorrect")
+                .in_band(band.ordinal));
         }
-        self.report.coverage.verified(band, rect, samples)?;
+        for (offset, row) in samples.chunks_exact(rect.width() as usize).enumerate() {
+            let y = rect.y() + offset as u32;
+            if !provenance[offset].is_known() {
+                // The stored bytes are not original values, so comparing them
+                // as if they were would manufacture spurious mismatches.
+                self.align(y)?;
+                self.report.not_original += row.len() as u64;
+                continue;
+            }
+            self.compare_row(y, band.ordinal, row)?;
+        }
+        self.report.coverage.verified(band, rect, samples, provenance)?;
         self.next_output = rect.bottom();
         Ok(())
     }

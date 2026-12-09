@@ -9,7 +9,9 @@ use super::Failure;
 
 type Result<T> = std::result::Result<T, Failure>;
 
-const SWITCHES: &[&str] = &["details", "layout", "metrics", "planes", "stream", "strict"];
+const SWITCHES: &[&str] = &[
+    "details", "layout", "metrics", "planes", "save-coverage", "stream", "strict",
+];
 const VALUES: &[&str] = &[
     "band",
     "band-order",
@@ -254,6 +256,7 @@ impl Args {
         }
         options.band_order = self.order("band-order")?;
         options.plane_order = self.order("plane-order")?;
+        options.save_coverage = self.switch("save-coverage");
         Ok(Encoding { options, details: self.switch("details"), stream: false })
     }
 

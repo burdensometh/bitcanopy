@@ -1,7 +1,7 @@
 use std::io::{Read, Seek, Write};
 
 use crate::decode::{Archive, AuditReport};
-use crate::encode::{encode, EncodeOptions, EncodeReport};
+use crate::encode::{encode as encode_archive, EncodeOptions, EncodeReport};
 use crate::format::{Fault, Geometry, Rect};
 
 use super::{Canvas, Recovered, RecoveryPolicy};
@@ -11,6 +11,10 @@ pub struct RepackOptions {
     pub window: Option<Rect>,
     pub fill: u8,
     pub policy: RecoveryPolicy,
+    /// Save a version 2 coverage section. A repack from a source that still
+    /// has unavailable or unconfirmed rows always saves it, regardless of this
+    /// flag, so a cropped window keeps the same pixel provenance.
+    pub save_coverage: bool,
     pub encode: EncodeOptions,
 }
 
@@ -20,6 +24,7 @@ impl Default for RepackOptions {
             window: None,
             fill: 0,
             policy: RecoveryPolicy::RequireComplete,
+            save_coverage: false,
             encode: EncodeOptions::default(),
         }
     }
@@ -61,7 +66,12 @@ impl PreparedRepack {
         if self.options.policy == RecoveryPolicy::RequireComplete {
             self.source.image.require_complete()?;
         }
-        encode(&self.source.image, output, self.options.encode)
+        let mut encode = self.options.encode;
+        encode.save_coverage = encode.save_coverage
+            || self.options.save_coverage
+            || self.source.image.unknown_rows() > 0
+            || !self.source.audit.coverage_faults.is_empty();
+        encode_archive(&self.source.image, output, encode)
     }
 
     pub fn into_recovered(self) -> Recovered {

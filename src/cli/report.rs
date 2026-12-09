@@ -17,9 +17,15 @@ pub(super) fn catalog(
     let healthy = slots.iter().filter(|slot| slot.entry().is_some()).count();
     writeln!(
         writer,
-        "size={}x{} depth={} band_rows={} archive_bytes={} directory_bytes={} window={} addressable={} unavailable={}",
-        geometry.width(), geometry.height(), geometry.depth(), geometry.band_rows(), index.archive_size(),
-        index.directory_size(), window, healthy, slots.len() - healthy,
+        "size={}x{} depth={} band_rows={} version={} archive_bytes={} directory_bytes={} coverage_bytes={} window={} addressable={} unavailable={}",
+        geometry.width(), geometry.height(), geometry.depth(), geometry.band_rows(), index.version(),
+        index.archive_size(), index.directory_size(), index.coverage_bytes(), window, healthy, slots.len() - healthy,
+    ).map_err(fault)?;
+    let table = index.coverage_table();
+    writeln!(
+        writer,
+        "coverage_present={} coverage_faults={} unknown_rows={}",
+        table.present(), table.faults().len(), table.unknown_rows(window),
     ).map_err(fault)?;
     for slot in slots {
         let band = slot.band;
@@ -38,6 +44,9 @@ pub(super) fn catalog(
     }
     if layout {
         write_layout(&mut writer, index)?;
+        for detail in index.coverage_table().faults() {
+            writeln!(writer, "coverage_unconfirmed {detail}").map_err(fault)?;
+        }
         let summary = index.summary();
         writeln!(
             writer,
@@ -56,7 +65,8 @@ pub(super) fn catalog(
         }
     }
     writer.flush().map_err(fault)?;
-    Ok(healthy == slots.len())
+    let coverage_clean = index.coverage_table().faults_in(window).is_empty();
+    Ok(healthy == slots.len() && coverage_clean)
 }
 
 fn write_layout(writer: &mut impl Write, index: &Catalog) -> Result<(), Fault> {
@@ -96,8 +106,9 @@ pub(super) fn delivered(delivery: DeliveryStats) -> Result<(), Fault> {
     let out = io::stdout();
     writeln!(
         out.lock(),
-        "verified_rows={} filled_rows={} pixel_bytes={} coverage_bytes={}",
-        delivery.verified_rows, delivery.filled_rows, delivery.pixel_bytes, delivery.coverage_bytes,
+        "verified_rows={} placeholder_rows={} filled_rows={} pixel_bytes={} coverage_bytes={}",
+        delivery.verified_rows, delivery.placeholder_rows, delivery.filled_rows, delivery.pixel_bytes,
+        delivery.coverage_bytes,
     ).map_err(fault)
 }
 

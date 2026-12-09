@@ -10,6 +10,7 @@ use super::Limits;
 pub struct ByteCounts {
     pub header: u64,
     pub directory: u64,
+    pub coverage: u64,
     pub band_checksum: u64,
     pub descriptors: u64,
     pub plane_payload: u64,
@@ -17,13 +18,14 @@ pub struct ByteCounts {
 
 impl ByteCounts {
     pub fn total(self) -> u64 {
-        self.header + self.directory + self.band_checksum + self.descriptors + self.plane_payload
+        self.header + self.directory + self.coverage + self.band_checksum + self.descriptors + self.plane_payload
     }
 
     fn difference(self, before: Self) -> Option<Self> {
         Some(Self {
             header: self.header.checked_sub(before.header)?,
             directory: self.directory.checked_sub(before.directory)?,
+            coverage: self.coverage.checked_sub(before.coverage)?,
             band_checksum: self.band_checksum.checked_sub(before.band_checksum)?,
             descriptors: self.descriptors.checked_sub(before.descriptors)?,
             plane_payload: self.plane_payload.checked_sub(before.plane_payload)?,
@@ -104,6 +106,7 @@ impl Metrics {
             ("input_bytes", self.bytes.total()),
             ("header_bytes", self.bytes.header),
             ("directory_bytes", self.bytes.directory),
+            ("coverage_bytes", self.bytes.coverage),
             ("band_checksum_bytes", self.bytes.band_checksum),
             ("descriptor_bytes", self.bytes.descriptors),
             ("plane_payload_bytes", self.bytes.plane_payload),
@@ -134,6 +137,7 @@ impl Metrics {
 pub(crate) enum InputKind {
     Header,
     Directory,
+    Coverage,
     BandChecksum,
     Descriptors,
     PlanePayload,
@@ -186,6 +190,7 @@ impl Meter {
         let destination = match input {
             InputKind::Header => &mut metrics.bytes.header,
             InputKind::Directory => &mut metrics.bytes.directory,
+            InputKind::Coverage => &mut metrics.bytes.coverage,
             InputKind::BandChecksum => &mut metrics.bytes.band_checksum,
             InputKind::Descriptors => &mut metrics.bytes.descriptors,
             InputKind::PlanePayload => &mut metrics.bytes.plane_payload,
