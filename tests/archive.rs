@@ -3,7 +3,7 @@ use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use bitcanopy::encode::{encode_pgm, LayoutOrder, RowEncoder};
 use bitcanopy::raster::{
     compose_masks, split_masks, Canvas, CompareSink, PgmSink, PreparedRepack, RecoveryPolicy,
-    RepackOptions, SampleRows,
+    RepackOptions, RepackSink, SampleRows,
 };
 use bitcanopy::{
     encode, Archive, Compression, DecodeOptions, EncodeOptions, ErrorKind, Limits, Raster, Rect,
@@ -272,6 +272,286 @@ fn image_and_coverage_never_treat_fill_as_verified() {
     canvas.verified(band, canvas.window(), &[5, 5]).unwrap();
     assert_eq!(canvas.sample(1, 1), Some(5));
     assert!(canvas.require_complete().is_ok());
+}
+
+fn patterned_raster(width: u32, height: u32, depth: u8) -> Raster {
+    let mask = (1u16 << depth) - 1;
+    let pixels = (0..height)
+        .flat_map(|y| (0..width).map(move |x| ((x.wrapping_mul(7) + y.wrapping_mul(13) + (x ^ y)) as u16 % mask) as u8))
+        .collect();
+    Raster::new(width, height, depth, pixels).unwrap()
+}
+
+fn archive_of(image: &Raster, band_rows: u16, mode: Compression) -> Vec<u8> {
+    let mut file = Cursor::new(Vec::new());
+    let options = EncodeOptions {
+        band_rows,
+        compression: mode,
+        band_order: LayoutOrder::Forward,
+        plane_order: LayoutOrder::Forward,
+        ..EncodeOptions::default()
+    };
+    encode(image, &mut file, options).unwrap();
+    file.into_inner()
+}
+
+#[test]
+fn streaming_reband_keeps_every_pixel_in_place_across_both_boundaries() {
+    // Source bands of 3 rows, output bands of 4 rows: neither boundary aligns.
+    let image = patterned_raster(11, 10, 3);
+    let bytes = archive_of(&image, 3, Compression::ZeroRuns);
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let window = opened.geometry().full_rect();
+    let mut output = Cursor::new(Vec::new());
+    let mut sink = RepackSink::new(
+        &mut output,
+        window,
+        3,
+        0,
+        RecoveryPolicy::RequireComplete,
+        EncodeOptions { band_rows: 4, ..EncodeOptions::default() },
+        opened.limits(),
+    )
+    .unwrap();
+    let audit = opened.visit_window(window, &mut sink).unwrap();
+    assert!(audit.is_clean());
+    let staging = sink.staging();
+    sink.finish().unwrap();
+
+    let mut rebuilt = Archive::open(Cursor::new(output.into_inner()), DecodeOptions::default()).unwrap();
+    assert_eq!(rebuilt.geometry().band_rows(), 4);
+    assert_eq!(rebuilt.geometry().band_count(), 3);
+    let recovered = rebuilt.extract(rebuilt.geometry().full_rect(), 0).unwrap();
+    assert!(recovered.audit.is_clean());
+    // Pointwise check of every row, in particular rows straddling source
+    // boundaries (2, 3, 5, 6, 8, 9) and output boundaries (3, 4, 7, 8).
+    for y in 0..10 {
+        assert_eq!(recovered.image.row(y).unwrap(), image.row(y).unwrap(), "row {y}");
+    }
+    // Only one source band (3 rows x 11) and one output band (4 rows x 11)
+    // are ever staged, regardless of the ten-row image height.
+    assert_eq!(staging.source_peak, 3 * 11);
+    assert_eq!(staging.output_peak, 4 * 11);
+    assert_eq!(staging.verified_rows, 10);
+    assert_eq!(staging.filled_rows, 0);
+}
+
+#[test]
+fn staging_peaks_stay_bounded_when_height_doubles_to_8192_rows() {
+    const WIDTH: u32 = 96;
+    const SOURCE_BANDS: u16 = 8;
+    const OUTPUT_BANDS: u16 = 4;
+    let measure = |height: u32| {
+        let image = patterned_raster(WIDTH, height, 2);
+        let bytes = archive_of(&image, SOURCE_BANDS, Compression::Raw);
+        let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+        let window = opened.geometry().full_rect();
+        let mut output = Cursor::new(Vec::new());
+        let mut sink = RepackSink::new(
+            &mut output,
+            window,
+            2,
+            0,
+            RecoveryPolicy::RequireComplete,
+            EncodeOptions { band_rows: OUTPUT_BANDS, ..EncodeOptions::default() },
+            opened.limits(),
+        )
+        .unwrap();
+        opened.visit_window(window, &mut sink).unwrap();
+        let staging = sink.staging();
+        sink.finish().unwrap();
+        assert_eq!(staging.verified_rows, height);
+        staging
+    };
+
+    let small = measure(4096);
+    let large = measure(8192);
+    // Doubling the image height must not enlarge either pixel staging area,
+    // only the number of rows that stream through it.
+    assert_eq!(small.source_peak, large.source_peak);
+    assert_eq!(small.output_peak, large.output_peak);
+    const MIB: u64 = 1024 * 1024;
+    assert!(large.source_peak < MIB, "source peak {} bytes", large.source_peak);
+    assert!(large.output_peak < MIB, "output peak {} bytes", large.output_peak);
+    assert_eq!(large.source_peak, u64::from(SOURCE_BANDS) * u64::from(WIDTH));
+    assert_eq!(large.output_peak, u64::from(OUTPUT_BANDS) * u64::from(WIDTH));
+}
+
+#[test]
+fn staging_peaks_stay_bounded_when_output_bands_are_taller() {
+    const WIDTH: u32 = 96;
+    let image = patterned_raster(WIDTH, 8192, 2);
+    let bytes = archive_of(&image, 4, Compression::Raw);
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let window = opened.geometry().full_rect();
+    let mut output = Cursor::new(Vec::new());
+    let mut sink = RepackSink::new(
+        &mut output,
+        window,
+        2,
+        0,
+        RecoveryPolicy::RequireComplete,
+        EncodeOptions { band_rows: 8, ..EncodeOptions::default() },
+        opened.limits(),
+    )
+    .unwrap();
+    opened.visit_window(window, &mut sink).unwrap();
+    let staging = sink.staging();
+    sink.finish().unwrap();
+    const MIB: u64 = 1024 * 1024;
+    assert!(staging.source_peak < MIB);
+    assert!(staging.output_peak < MIB);
+    assert_eq!(staging.source_peak, 4 * u64::from(WIDTH));
+    assert_eq!(staging.output_peak, 8 * u64::from(WIDTH));
+}
+
+#[test]
+fn strict_streaming_reband_publishes_nothing_when_a_band_is_bad() {
+    let image = patterned_raster(9, 9, 3);
+    let mut bytes = archive_of(&image, 3, Compression::Raw);
+    // Corrupt the last band so the failure is only discovered at the tail.
+    let last = band_start(&bytes, 2);
+    bytes[last + 20] ^= 1;
+
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let window = opened.geometry().full_rect();
+    let mut output = Cursor::new(Vec::new());
+    let mut sink = RepackSink::new(
+        &mut output,
+        window,
+        3,
+        0,
+        RecoveryPolicy::RequireComplete,
+        EncodeOptions { band_rows: 4, ..EncodeOptions::default() },
+        opened.limits(),
+    )
+    .unwrap();
+    let result = opened.visit_window(window, &mut sink);
+    let fault = result.unwrap_err();
+    assert_eq!(fault.band, Some(2));
+    // Nothing finalizable: the destination must not contain a valid archive.
+    assert!(sink.finish().is_err());
+    assert!(Archive::open(Cursor::new(output.into_inner()), DecodeOptions::default()).is_err());
+}
+
+#[test]
+fn fill_streaming_reband_replaces_only_the_rows_covered_by_bad_bands() {
+    let image = patterned_raster(9, 9, 3);
+    let mut bytes = archive_of(&image, 3, Compression::Raw);
+    let bad_band = 1;
+    let bad_start = band_start(&bytes, bad_band);
+    bytes[bad_start + 12] ^= 1;
+
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let window = opened.geometry().full_rect();
+    let mut output = Cursor::new(Vec::new());
+    let mut coverage = Vec::new();
+    let mut sink = RepackSink::new(
+        &mut output,
+        window,
+        3,
+        5,
+        RecoveryPolicy::FillHoles,
+        EncodeOptions { band_rows: 4, ..EncodeOptions::default() },
+        opened.limits(),
+    )
+    .unwrap()
+    .with_coverage(&mut coverage)
+    .unwrap();
+    let audit = opened.visit_window(window, &mut sink).unwrap();
+    assert_eq!(audit.rejected(), 1);
+    let staging = sink.staging();
+    assert_eq!(staging.verified_rows, 6);
+    assert_eq!(staging.filled_rows, 3);
+    sink.finish().unwrap();
+
+    let mut rebuilt = Archive::open(Cursor::new(output.into_inner()), DecodeOptions::default()).unwrap();
+    let recovered = rebuilt.extract(rebuilt.geometry().full_rect(), 0).unwrap();
+    for y in 0..9 {
+        for x in 0..9 {
+            let got = recovered.image.sample(x, y).unwrap();
+            if (3..6).contains(&y) {
+                // Only the rejected band's rows carry the fill value.
+                assert_eq!(got, 5, "filled pixel at {x},{y}");
+            } else {
+                assert_eq!(got, image.pixel(x, y).unwrap(), "healthy pixel at {x},{y}");
+            }
+        }
+    }
+
+    // Coverage sidecar: ones outside the bad band, zeroes exactly on rows 3..6.
+    let parsed = bitcanopy::raster::load_pgm(Cursor::new(coverage), Limits::default()).unwrap();
+    for y in 0..9 {
+        let expected = if (3..6).contains(&y) { 0 } else { 1 };
+        for x in 0..9 {
+            assert_eq!(parsed.pixel(x, y), Some(expected), "coverage at {x},{y}");
+        }
+    }
+}
+
+#[test]
+fn streaming_reband_works_with_every_output_codec_and_plane_order() {
+    for mode in [Compression::Raw, Compression::ZeroRuns, Compression::XorRuns, Compression::Adaptive] {
+        for plane_order in [LayoutOrder::Forward, LayoutOrder::Reverse] {
+            let image = patterned_raster(13, 11, 3);
+            let bytes = archive_of(&image, 5, Compression::ZeroRuns);
+            let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+            let window = opened.geometry().full_rect();
+            let mut output = Cursor::new(Vec::new());
+            let mut sink = RepackSink::new(
+                &mut output,
+                window,
+                3,
+                0,
+                RecoveryPolicy::RequireComplete,
+                EncodeOptions {
+                    band_rows: 4,
+                    compression: mode,
+                    plane_order,
+                    ..EncodeOptions::default()
+                },
+                opened.limits(),
+            )
+            .unwrap();
+            opened.visit_window(window, &mut sink).unwrap();
+            sink.finish().unwrap();
+
+            let mut rebuilt =
+                Archive::open(Cursor::new(output.into_inner()), DecodeOptions::default()).unwrap();
+            let recovered = rebuilt.extract(rebuilt.geometry().full_rect(), 0).unwrap();
+            assert!(recovered.audit.is_clean(), "{mode:?} {plane_order:?}");
+            for y in 0..11 {
+                assert_eq!(recovered.image.row(y).unwrap(), image.row(y).unwrap(), "{mode:?} {plane_order:?} row {y}");
+            }
+        }
+    }
+}
+
+#[test]
+fn streaming_reband_rejects_reverse_band_order_upfront() {
+    let image = patterned_raster(7, 7, 2);
+    let bytes = archive_of(&image, 3, Compression::Raw);
+    let opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let window = opened.geometry().full_rect();
+    let mut output = Cursor::new(Vec::new());
+    let fault = RepackSink::new(
+        &mut output,
+        window,
+        2,
+        0,
+        RecoveryPolicy::RequireComplete,
+        EncodeOptions {
+            band_rows: 4,
+            band_order: LayoutOrder::Reverse,
+            ..EncodeOptions::default()
+        },
+        opened.limits(),
+    )
+    .err()
+    .unwrap();
+    assert_eq!(fault.kind, ErrorKind::InvalidRaster);
+    assert_eq!(fault.stage, Stage::Encode);
+    assert_eq!(output.into_inner().len(), 0);
 }
 
 fn band_start(bytes: &[u8], index: usize) -> usize {

@@ -154,6 +154,9 @@ pub(super) fn parse(mut words: impl Iterator<Item = OsString>) -> Result<Command
             let [source, destination] = args.paths::<2>()?;
             let export = args.export(limits)?;
             let encoding = args.encode(limits)?;
+            if encoding.options.band_order == LayoutOrder::Reverse {
+                return Err(Failure::usage("repack streams rows in order; --band-order reverse is not supported"));
+            }
             Command::Repack { source, destination, export, encoding }
         }
         _ => return Err(Failure::usage(format!("unknown command {}", verb.to_string_lossy()))),

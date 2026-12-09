@@ -1,12 +1,12 @@
 use std::fs::File;
-use std::io::BufReader;
+use std::io::{BufReader, Seek, Write};
 use std::path::{Path, PathBuf};
 
 use bitcanopy::decode::AuditReport;
-use bitcanopy::encode::{encode_pgm, encode_pgm_masks};
+use bitcanopy::encode::{encode_pgm, encode_pgm_masks, EncodeReport};
 use bitcanopy::raster::{
     compose_masks, load_pgm, write_coverage_pgm, write_pgm, DeliveryStats, PgmSink,
-    CompareSink, PreparedRepack, RecoveryPolicy, RepackOptions, SampleRows,
+    CompareSink, RecoveryPolicy, RepackSink, RepackStaging, SampleRows,
 };
 use bitcanopy::{encode, Archive, DecodeOptions, Fault, Limits, Rect, Stage};
 
@@ -185,32 +185,53 @@ fn stream_output(
 
 fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding) -> Result<bool, Fault> {
     let mut archive = read_archive(source, &export.reading)?;
+    let window = selection(&archive, export.reading.window);
+    archive.geometry().validate_rect(window)?;
     let policy = if export.fill.is_some() {
         RecoveryPolicy::FillHoles
     } else {
         RecoveryPolicy::RequireComplete
     };
-    let options = RepackOptions {
-        window: export.reading.window,
-        fill: export.fill.unwrap_or(0),
-        policy,
-        encode: encoding.options,
-    };
-    let result = PreparedRepack::read(&mut archive, options);
-    let repack = finish_read(&archive, export.reading.metrics, result)?;
-    let clean = repack.audit().is_clean();
-    report::audit(repack.audit(), false)?;
-    if !repack.can_publish() {
-        return Ok(false);
-    }
+    let fill = export.fill.unwrap_or(0);
     let mut output = OutputFiles::new(destination, export.coverage.as_deref())?;
-    let encoded = repack.encode_into(output.primary())?;
-    if let Some(mask) = output.coverage() {
-        write_coverage_pgm(mask, repack.canvas())?;
-    }
+    let (primary, coverage) = output.destinations();
+    let sink = RepackSink::new(
+        primary,
+        window,
+        archive.geometry().depth(),
+        fill,
+        policy,
+        encoding.options,
+        archive.limits(),
+    )?;
+    let result = if let Some(mask) = coverage {
+        drive_reband(&mut archive, window, sink.with_coverage(mask)?)
+    } else {
+        drive_reband(&mut archive, window, sink)
+    };
+    let (audit, encoded, staging) = finish_read(&archive, export.reading.metrics, result)?;
+    let clean = audit.is_clean();
+    report::audit(&audit, false)?;
     output.publish()?;
     report::encoded(&encoded, encoding.details)?;
+    report::reband_staging(staging)?;
     Ok(clean)
+}
+
+fn drive_reband<R, W, M>(
+    archive: &mut Archive<R>,
+    window: Rect,
+    mut sink: RepackSink<'_, W, M>,
+) -> Result<(AuditReport, EncodeReport, RepackStaging), Fault>
+where
+    R: std::io::Read + std::io::Seek,
+    W: Write + Seek,
+    M: Write,
+{
+    let audit = archive.visit_window(window, &mut sink)?;
+    let staging = sink.staging();
+    let encoded = sink.finish()?;
+    Ok((audit, encoded, staging))
 }
 
 fn compare(source: &Path, reference: &Path, reading: Reading, max_diffs: usize) -> Result<bool, Fault> {

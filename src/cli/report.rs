@@ -2,7 +2,7 @@ use std::io::{self, Write};
 
 use bitcanopy::decode::AuditReport;
 use bitcanopy::directory::{Catalog, SlotStatus};
-use bitcanopy::raster::DeliveryStats;
+use bitcanopy::raster::{DeliveryStats, RepackStaging};
 use bitcanopy::{EncodeReport, Fault, Metrics, Rect, Stage};
 
 pub(super) fn catalog(
@@ -98,6 +98,15 @@ pub(super) fn delivered(delivery: DeliveryStats) -> Result<(), Fault> {
         out.lock(),
         "verified_rows={} filled_rows={} pixel_bytes={} coverage_bytes={}",
         delivery.verified_rows, delivery.filled_rows, delivery.pixel_bytes, delivery.coverage_bytes,
+    ).map_err(fault)
+}
+
+pub(super) fn reband_staging(staging: RepackStaging) -> Result<(), Fault> {
+    let out = io::stdout();
+    writeln!(
+        out.lock(),
+        "reband_verified_rows={} reband_filled_rows={} reband_source_staging_peak={} reband_output_staging_peak={}",
+        staging.verified_rows, staging.filled_rows, staging.source_peak, staging.output_peak,
     ).map_err(fault)
 }
 

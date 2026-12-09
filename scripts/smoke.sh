@@ -40,8 +40,12 @@ grep -qx 'row_cache_peak=2' "$scratch/audit.log"
 "$bin" extract "$scratch/masks.btc" "$scratch/window.pgm" --window 1,1,7,3 --stream --metrics
 cmp "$scratch/expected-window.pgm" "$scratch/window.pgm"
 "$bin" compare "$scratch/masks.btc" "$scratch/expected.pgm" --window 1,1,7,3
-"$bin" repack "$scratch/masks.btc" "$scratch/reband.btc" --band-rows 4 --band-order reverse --codec xor-runs
+"$bin" repack "$scratch/masks.btc" "$scratch/reband.btc" --band-rows 4 --codec xor-runs
 "$bin" extract "$scratch/reband.btc" "$scratch/full.pgm"
 cmp "$scratch/expected.pgm" "$scratch/full.pgm"
+"$bin" repack "$scratch/masks.btc" "$scratch/reband-fill.btc" --band-rows 3 --fill 0 \
+  --coverage "$scratch/reband-coverage.pgm"
+"$bin" extract "$scratch/reband-fill.btc" "$scratch/fill-full.pgm"
+cmp "$scratch/expected.pgm" "$scratch/fill-full.pgm"
 
 printf '%s\n' 'bitcanopy smoke: all commands and pixel comparisons passed'

@@ -71,6 +71,14 @@ impl<'a, W: Seek + Write> RowEncoder<'a, W> {
         self.geometry
     }
 
+    /// Pixel bytes currently staged for the band still being assembled.
+    ///
+    /// The backing allocation never exceeds one output band, so this is also
+    /// the encoder-side pixel staging peak while the stream runs.
+    pub fn pending_bytes(&self) -> usize {
+        self.samples.capacity()
+    }
+
     pub fn progress(&self) -> RowProgress {
         RowProgress {
             next_row: self.next_y,
