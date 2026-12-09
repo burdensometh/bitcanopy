@@ -14,6 +14,7 @@ const VALUES: &[&str] = &[
     "band",
     "band-order",
     "band-rows",
+    "bit-coverage",
     "codec",
     "coverage",
     "fill",
@@ -90,6 +91,7 @@ pub(super) struct Reading {
 pub(super) struct Export {
     pub(super) reading: Reading,
     pub(super) coverage: Option<PathBuf>,
+    pub(super) bit_coverage: Option<PathBuf>,
     pub(super) fill: Option<u8>,
 }
 
@@ -273,8 +275,9 @@ impl Args {
     fn export(&mut self, limits: Limits) -> Result<Export> {
         let reading = self.reading(limits)?;
         let coverage = self.values.remove("coverage").map(PathBuf::from);
+        let bit_coverage = self.values.remove("bit-coverage").map(PathBuf::from);
         let fill = self.number("fill")?;
-        Ok(Export { reading, coverage, fill })
+        Ok(Export { reading, coverage, bit_coverage, fill })
     }
 
     fn limits(&mut self) -> Result<Limits> {

@@ -142,6 +142,9 @@ impl fmt::Display for CoverageRun {
         match self.status {
             RowCoverage::Unknown => write!(f, " pending"),
             RowCoverage::Verified(band) => write!(f, " verified band={band}"),
+            RowCoverage::Partial { band, known } => {
+                write!(f, " partial band={band} known_bits=0x{known:02x}")
+            }
             RowCoverage::Rejected(band) => write!(f, " unavailable band={band}"),
         }
     }

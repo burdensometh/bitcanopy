@@ -175,6 +175,20 @@ pub fn write_coverage_pgm(mut writer: impl Write, canvas: &Canvas) -> Result<(),
     writer.flush().map_err(|error| Fault::io(Stage::Output, error))
 }
 
+/// Writes the per-pixel known-bit masks as a P5 gray image (maximum 255).
+/// Each sample byte is the [`crate::raster::KnownBitMask`] of that pixel:
+/// bit `b` set means sample bit `b` was independently verified. Unlike
+/// [`write_coverage_pgm`], this preserves bit-level recovery evidence.
+pub fn write_bit_coverage_pgm(mut writer: impl Write, canvas: &Canvas) -> Result<(), Fault> {
+    let masks = canvas.known_bits();
+    if masks.len() != canvas.window().pixels() as usize {
+        return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Output, "known-bit map length disagrees with canvas"));
+    }
+    write_header(&mut writer, canvas.width(), canvas.height(), 255)?;
+    writer.write_all(masks).map_err(|error| Fault::io(Stage::Output, error))?;
+    writer.flush().map_err(|error| Fault::io(Stage::Output, error))
+}
+
 fn write_header(writer: &mut impl Write, width: u32, height: u32, max: u8) -> Result<(), Fault> {
     write!(writer, "P5\n{width} {height}\n{max}\n").map_err(|error| Fault::io(Stage::Output, error))
 }

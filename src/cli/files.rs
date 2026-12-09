@@ -69,16 +69,33 @@ impl Drop for PendingOutput {
 pub(super) struct OutputFiles {
     primary: PendingOutput,
     coverage: Option<PendingOutput>,
+    bit_coverage: Option<PendingOutput>,
 }
 
 impl OutputFiles {
     pub(super) fn new(output: &Path, coverage: Option<&Path>) -> Result<Self, Fault> {
-        if coverage.is_some_and(|mask| same_destination(output, mask)) {
-            return Err(output_error(output, "output and coverage must have different file names"));
+        Self::new_with_bit_coverage(output, coverage, None)
+    }
+
+    pub(super) fn new_with_bit_coverage(
+        output: &Path,
+        coverage: Option<&Path>,
+        bit_coverage: Option<&Path>,
+    ) -> Result<Self, Fault> {
+        for sidecar in coverage.into_iter().chain(bit_coverage) {
+            if same_destination(output, sidecar) {
+                return Err(output_error(output, "output and coverage must have different file names"));
+            }
+        }
+        if let (Some(row_mask), Some(bit_mask)) = (coverage, bit_coverage) {
+            if same_destination(row_mask, bit_mask) {
+                return Err(output_error(bit_mask, "coverage sidecars must have different file names"));
+            }
         }
         let primary = PendingOutput::new(output)?;
         let coverage = coverage.map(PendingOutput::new).transpose()?;
-        Ok(Self { primary, coverage })
+        let bit_coverage = bit_coverage.map(PendingOutput::new).transpose()?;
+        Ok(Self { primary, coverage, bit_coverage })
     }
 
     pub(super) fn primary(&mut self) -> &mut File {
@@ -89,13 +106,27 @@ impl OutputFiles {
         self.coverage.as_mut().map(PendingOutput::file)
     }
 
-    pub(super) fn destinations(&mut self) -> (&mut File, Option<&mut File>) {
-        (&mut self.primary.file, self.coverage.as_mut().map(PendingOutput::file))
+    pub(super) fn bit_coverage(&mut self) -> Option<&mut File> {
+        self.bit_coverage.as_mut().map(PendingOutput::file)
+    }
+
+    pub(super) fn destinations3(
+        &mut self,
+    ) -> (&mut File, Option<&mut File>, Option<&mut File>) {
+        (
+            &mut self.primary.file,
+            self.coverage.as_mut().map(PendingOutput::file),
+            self.bit_coverage.as_mut().map(PendingOutput::file),
+        )
     }
 
     pub(super) fn publish(self) -> Result<(), Fault> {
         self.primary.sync()?;
         if let Some(mask) = &self.coverage {
+            mask.sync()?;
+            mask.publish()?;
+        }
+        if let Some(mask) = &self.bit_coverage {
             mask.sync()?;
             mask.publish()?;
         }

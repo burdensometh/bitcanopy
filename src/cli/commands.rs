@@ -5,8 +5,9 @@ use std::path::{Path, PathBuf};
 use bitcanopy::decode::AuditReport;
 use bitcanopy::encode::{encode_pgm, encode_pgm_masks};
 use bitcanopy::raster::{
-    compose_masks, load_pgm, write_coverage_pgm, write_pgm, DeliveryStats, PgmSink,
-    CompareSink, PreparedRepack, RecoveryPolicy, RepackOptions, SampleRows,
+    compose_masks, load_pgm, write_bit_coverage_pgm, write_coverage_pgm, write_pgm,
+    DeliveryStats, PgmSink, CompareSink, PreparedRepack, RecoveryPolicy, RepackOptions,
+    SampleRows,
 };
 use bitcanopy::{encode, Archive, DecodeOptions, Fault, Limits, Rect, Stage};
 
@@ -142,10 +143,17 @@ fn extract(source: &Path, destination: &Path, options: Export, strict: bool, str
     if strict && !clean {
         return Ok(false);
     }
-    let mut output = OutputFiles::new(destination, options.coverage.as_deref())?;
+    let mut output = OutputFiles::new_with_bit_coverage(
+        destination,
+        options.coverage.as_deref(),
+        options.bit_coverage.as_deref(),
+    )?;
     write_pgm(output.primary(), &recovered.image)?;
     if let Some(mask) = output.coverage() {
         write_coverage_pgm(mask, &recovered.image)?;
+    }
+    if let Some(mask) = output.bit_coverage() {
+        write_bit_coverage_pgm(mask, &recovered.image)?;
     }
     output.publish()?;
     Ok(clean)
@@ -159,11 +167,18 @@ fn stream_output(
     fill: u8,
     strict: bool,
 ) -> Result<bool, Fault> {
-    let mut files = OutputFiles::new(destination, options.coverage.as_deref())?;
-    let (output, mask) = files.destinations();
-    let mut sink = PgmSink::new(
+    let mut files = OutputFiles::new_with_bit_coverage(
+        destination,
+        options.coverage.as_deref(),
+        options.bit_coverage.as_deref(),
+    )?;
+    let (output, mask, bit_mask) = files.destinations3();
+    let bit_writer: Option<Box<dyn std::io::Write + '_>> =
+        bit_mask.map(|file| Box::new(file) as Box<dyn std::io::Write>);
+    let mut sink = PgmSink::new_with_bit_coverage(
         output,
         mask,
+        bit_writer,
         window,
         archive.geometry().depth(),
         fill,
@@ -203,10 +218,17 @@ fn repack(source: &Path, destination: &Path, export: Export, encoding: Encoding)
     if !repack.can_publish() {
         return Ok(false);
     }
-    let mut output = OutputFiles::new(destination, export.coverage.as_deref())?;
+    let mut output = OutputFiles::new_with_bit_coverage(
+        destination,
+        export.coverage.as_deref(),
+        export.bit_coverage.as_deref(),
+    )?;
     let encoded = repack.encode_into(output.primary())?;
     if let Some(mask) = output.coverage() {
         write_coverage_pgm(mask, repack.canvas())?;
+    }
+    if let Some(mask) = output.bit_coverage() {
+        write_bit_coverage_pgm(mask, repack.canvas())?;
     }
     output.publish()?;
     report::encoded(&encoded, encoding.details)?;

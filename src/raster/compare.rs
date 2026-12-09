@@ -28,13 +28,18 @@ pub struct CompareReport {
     pub compared: u64,
     pub different: u64,
     pub unavailable: u64,
+    /// Pixels delivered through a partially recovered band (some bits unknown).
+    pub partial: u64,
     pub details: Vec<SampleMismatch>,
     coverage: CoverageLog,
 }
 
 impl CompareReport {
     pub fn exact(&self) -> bool {
-        self.different == 0 && self.unavailable == 0 && self.compared == self.window.pixels()
+        self.different == 0
+            && self.unavailable == 0
+            && self.partial == 0
+            && self.compared == self.window.pixels()
     }
 
     pub fn matches_where_available(&self) -> bool {
@@ -48,8 +53,8 @@ impl CompareReport {
     pub fn write_report(&self, mut writer: impl Write) -> std::io::Result<()> {
         writeln!(
             writer,
-            "window={} compared={} mismatches={} unavailable_samples={} shown_mismatches={}",
-            self.window, self.compared, self.different, self.unavailable, self.details.len()
+            "window={} compared={} mismatches={} unavailable_samples={} partial_samples={} shown_mismatches={}",
+            self.window, self.compared, self.different, self.unavailable, self.partial, self.details.len()
         )?;
         for sample in &self.details {
             writeln!(
@@ -123,6 +128,7 @@ impl<R: BufRead> CompareSink<R> {
                 compared: 0,
                 different: 0,
                 unavailable: 0,
+                partial: 0,
                 details,
                 coverage: CoverageLog::new(window),
             },
@@ -176,6 +182,19 @@ impl<R: BufRead> CompareSink<R> {
     }
 
     fn compare_row(&mut self, y: u32, band: u32, row: &[u8]) -> Result<(), Fault> {
+        self.compare_masked_row(y, band, row, u8::MAX)
+    }
+
+    /// Compares one delivered row against the reference. When `known_mask` is
+    /// narrower than the depth mask, only the verified bits are compared; the
+    /// unknown bits are ignored rather than counted as differences.
+    fn compare_masked_row(
+        &mut self,
+        y: u32,
+        band: u32,
+        row: &[u8],
+        known_mask: u8,
+    ) -> Result<(), Fault> {
         self.align(y)?;
         let left = match self.reference {
             ReferenceExtent::Window => 0,
@@ -184,7 +203,9 @@ impl<R: BufRead> CompareSink<R> {
         let expected = &self.scratch[left..left + row.len()];
         self.report.compared += row.len() as u64;
         for (index, (&actual, &expected)) in row.iter().zip(expected).enumerate() {
-            if actual == expected {
+            let actual_known = actual & known_mask;
+            let expected_known = expected & known_mask;
+            if actual_known == expected_known {
                 continue;
             }
             self.report.different += 1;
@@ -193,8 +214,8 @@ impl<R: BufRead> CompareSink<R> {
                     x: self.window.x() + index as u32,
                     y,
                     band,
-                    expected,
-                    actual,
+                    expected: expected_known,
+                    actual: actual_known,
                 });
             }
         }
@@ -212,6 +233,33 @@ impl<R: BufRead> RasterSink for CompareSink<R> {
         for (offset, row) in samples.chunks_exact(rect.width() as usize).enumerate() {
             self.compare_row(rect.y() + offset as u32, band.ordinal, row)?;
         }
+        self.report.coverage.verified(band, rect, samples)?;
+        self.next_output = rect.bottom();
+        Ok(())
+    }
+
+    fn verified_partial(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        samples: &[u8],
+        known_bits: u8,
+        depth: u8,
+        _faults: &[Fault],
+    ) -> Result<(), Fault> {
+        self.check_region(band, rect)?;
+        if samples.len() as u64 != rect.pixels() {
+            return Err(Fault::new(ErrorKind::InvalidRaster, Stage::Assemble, "sample region length is incorrect")
+                .in_band(band.ordinal));
+        }
+        let full_mask = crate::raster::validate_depth(depth)?;
+        for (offset, row) in samples.chunks_exact(rect.width() as usize).enumerate() {
+            self.compare_masked_row(rect.y() + offset as u32, band.ordinal, row, known_bits)?;
+        }
+        if known_bits != full_mask {
+            self.report.partial += rect.pixels();
+        }
+        // The row was delivered; the coverage log tracks row ordering only.
         self.report.coverage.verified(band, rect, samples)?;
         self.next_output = rect.bottom();
         Ok(())

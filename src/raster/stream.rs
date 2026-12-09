@@ -5,9 +5,10 @@ use crate::meter::Limits;
 
 use super::{capacity_fault, validate_depth, RasterSink, RecoveryPolicy};
 
-pub struct PgmSink<W, M> {
+pub struct PgmSink<'a, W, M> {
     pixels: W,
     coverage: Option<M>,
+    bit_coverage: Option<Box<dyn Write + 'a>>,
     window: Rect,
     next_row: u32,
     width: usize,
@@ -16,6 +17,7 @@ pub struct PgmSink<W, M> {
     filler: Vec<u8>,
     valid_mask: Vec<u8>,
     invalid_mask: Vec<u8>,
+    projected: Vec<u8>,
     delivered: DeliveryStats,
     broken: bool,
 }
@@ -28,16 +30,46 @@ pub struct DeliveryStats {
     pub coverage_bytes: u64,
 }
 
-impl<W: Write, M: Write> PgmSink<W, M> {
+impl<W: Write, M: Write> PgmSink<'_, W, M> {
     pub fn new(
-        mut pixels: W,
-        mut coverage: Option<M>,
+        pixels: W,
+        coverage: Option<M>,
         window: Rect,
         depth: u8,
         fill: u8,
         policy: RecoveryPolicy,
         limits: Limits,
-    ) -> Result<Self, Fault> {
+    ) -> Result<PgmSink<'static, W, M>, Fault> {
+        PgmSink::construct(pixels, coverage, None, window, depth, fill, policy, limits)
+    }
+
+    /// Constructs a sink with an optional per-pixel known-bit-mask sidecar
+    /// (P5, maximum 255). The sidecar header is written immediately; each
+    /// delivered region appends one mask byte per pixel.
+    pub fn new_with_bit_coverage<'a>(
+        pixels: W,
+        coverage: Option<M>,
+        bit_coverage: Option<Box<dyn Write + 'a>>,
+        window: Rect,
+        depth: u8,
+        fill: u8,
+        policy: RecoveryPolicy,
+        limits: Limits,
+    ) -> Result<PgmSink<'a, W, M>, Fault> {
+        PgmSink::construct(pixels, coverage, bit_coverage, window, depth, fill, policy, limits)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn construct<'a>(
+        mut pixels: W,
+        mut coverage: Option<M>,
+        mut bit_coverage: Option<Box<dyn Write + 'a>>,
+        window: Rect,
+        depth: u8,
+        fill: u8,
+        policy: RecoveryPolicy,
+        limits: Limits,
+    ) -> Result<PgmSink<'a, W, M>, Fault> {
         let max_sample = validate_depth(depth)?;
         if fill > max_sample {
             return Err(Fault::new(ErrorKind::PixelRange, Stage::Output, "fill sample exceeds P5 output depth"));
@@ -50,13 +82,19 @@ impl<W: Write, M: Write> PgmSink<W, M> {
         } else {
             (Vec::new(), Vec::new())
         };
+        let projected = constant_row(width, 0)?;
         write_header(&mut pixels, window, max_sample)?;
         if let Some(coverage) = coverage.as_mut() {
             write_header(coverage, window, 1)?;
         }
-        Ok(Self {
+        if let Some(bit_coverage) = bit_coverage.as_mut() {
+            write_bit_header(bit_coverage, window)?;
+            bit_coverage.flush().map_err(output_fault)?;
+        }
+        Ok(PgmSink {
             pixels,
             coverage,
+            bit_coverage,
             window,
             next_row: window.y(),
             width,
@@ -65,11 +103,14 @@ impl<W: Write, M: Write> PgmSink<W, M> {
             filler,
             valid_mask,
             invalid_mask,
+            projected,
             delivered: DeliveryStats::default(),
             broken: false,
         })
     }
+}
 
+impl<'a, W: Write, M: Write> PgmSink<'a, W, M> {
     pub fn stats(&self) -> DeliveryStats {
         self.delivered
     }
@@ -82,6 +123,9 @@ impl<W: Write, M: Write> PgmSink<W, M> {
         self.pixels.flush().map_err(output_fault)?;
         if let Some(ref mut coverage) = self.coverage {
             coverage.flush().map_err(output_fault)?;
+        }
+        if let Some(ref mut bit_coverage) = self.bit_coverage {
+            bit_coverage.flush().map_err(output_fault)?;
         }
         Ok((self.pixels, self.coverage, self.delivered))
     }
@@ -97,12 +141,19 @@ impl<W: Write, M: Write> PgmSink<W, M> {
                 ErrorKind::Bounds,
                 Stage::Output,
                 "events must cover the requested rows in ascending order",
-            ).in_band(band.ordinal).in_row(self.next_row));
+            )
+            .in_band(band.ordinal).in_row(self.next_row));
         }
         Ok(())
     }
 
-    fn commit(&mut self, band: BandGeometry, region: Rect, data: Option<&[u8]>) -> Result<(), Fault> {
+    fn commit(
+        &mut self,
+        band: BandGeometry,
+        region: Rect,
+        data: Option<&[u8]>,
+        known_bits: Option<u8>,
+    ) -> Result<(), Fault> {
         self.position(band, region)?;
         if let Some(data) = data {
             if data.len() as u64 != region.pixels() {
@@ -114,9 +165,27 @@ impl<W: Write, M: Write> PgmSink<W, M> {
                     .in_band(band.ordinal));
             }
         }
+        let partial = known_bits.is_some_and(|mask| mask != self.max_sample);
         for index in 0..region.height() as usize {
             let start = index * self.width;
-            let row = data.map_or(&self.filler[..], |bytes| &bytes[start..start + self.width]);
+            let row: &[u8] = match data {
+                None => &self.filler[..],
+                Some(bytes) => {
+                    let row = &bytes[start..start + self.width];
+                    match known_bits {
+                        // Project unknown bits onto the fill value so streaming
+                        // output matches the accumulated Canvas semantics.
+                        Some(mask) if partial => {
+                            let fill_unknown = self.filler[0] & (self.max_sample ^ mask);
+                            for (slot, &sample) in self.projected.iter_mut().zip(row) {
+                                *slot = (sample & mask) | fill_unknown;
+                            }
+                            &self.projected[..self.width]
+                        }
+                        _ => row,
+                    }
+                }
+            };
             let result = self.pixels.write_all(row);
             if let Err(error) = result {
                 self.broken = true;
@@ -124,12 +193,26 @@ impl<W: Write, M: Write> PgmSink<W, M> {
             }
             self.delivered.pixel_bytes += self.width as u64;
             if let Some(coverage) = self.coverage.as_mut() {
-                let mask = if data.is_some() { &self.valid_mask } else { &self.invalid_mask };
+                // The row coverage sidecar stays row-level: only a fully known
+                // row is marked verified; partial rows read as unavailable here.
+                let mask = if data.is_some() && !partial {
+                    &self.valid_mask
+                } else {
+                    &self.invalid_mask
+                };
                 if let Err(error) = coverage.write_all(mask) {
                     self.broken = true;
                     return Err(output_fault(error).in_band(band.ordinal).in_row(self.next_row));
                 }
                 self.delivered.coverage_bytes += self.width as u64;
+            }
+            if let Some(bit_coverage) = self.bit_coverage.as_mut() {
+                let mask = known_bits.unwrap_or(0);
+                self.projected.fill(mask);
+                if let Err(error) = bit_coverage.write_all(&self.projected[..self.width]) {
+                    self.broken = true;
+                    return Err(output_fault(error).in_band(band.ordinal).in_row(self.next_row));
+                }
             }
             if data.is_some() {
                 self.delivered.verified_rows += 1;
@@ -142,9 +225,26 @@ impl<W: Write, M: Write> PgmSink<W, M> {
     }
 }
 
-impl<W: Write, M: Write> RasterSink for PgmSink<W, M> {
+impl<'a, W: Write, M: Write> RasterSink for PgmSink<'a, W, M> {
     fn verified(&mut self, band: BandGeometry, rect: Rect, samples: &[u8]) -> Result<(), Fault> {
-        self.commit(band, rect, Some(samples))
+        self.commit(band, rect, Some(samples), Some(self.max_sample))
+    }
+
+    fn verified_partial(
+        &mut self,
+        band: BandGeometry,
+        rect: Rect,
+        samples: &[u8],
+        known_bits: u8,
+        depth: u8,
+        _faults: &[Fault],
+    ) -> Result<(), Fault> {
+        let full = validate_depth(depth)?;
+        if full != self.max_sample {
+            return Err(Fault::new(ErrorKind::Dimensions, Stage::Output, "sink depth disagrees with delivery depth")
+                .in_band(band.ordinal));
+        }
+        self.commit(band, rect, Some(samples), Some(known_bits))
     }
 
     fn rejected(&mut self, band: BandGeometry, rect: Rect, fault: &Fault) -> Result<(), Fault> {
@@ -153,12 +253,16 @@ impl<W: Write, M: Write> RasterSink for PgmSink<W, M> {
             self.broken = true;
             return Err(fault.clone());
         }
-        self.commit(band, rect, None)
+        self.commit(band, rect, None, None)
     }
 }
 
 fn write_header(writer: &mut impl Write, window: Rect, max: u8) -> Result<(), Fault> {
     write!(writer, "P5\n{} {}\n{max}\n", window.width(), window.height()).map_err(output_fault)
+}
+
+fn write_bit_header(writer: &mut impl Write, window: Rect) -> Result<(), Fault> {
+    write!(writer, "P5\n{} {}\n255\n", window.width(), window.height()).map_err(output_fault)
 }
 
 fn constant_row(width: usize, value: u8) -> Result<Vec<u8>, Fault> {

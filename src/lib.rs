@@ -7,8 +7,8 @@ pub mod format;
 pub mod meter;
 pub mod raster;
 
-pub use decode::{Archive, AuditReport, BandEvent, DecodeOptions};
+pub use decode::{Archive, AuditReport, BandEvent, BandReport, DecodeOptions, PlaneReport};
 pub use encode::{encode, Compression, EncodeOptions, EncodeReport};
 pub use format::{ErrorKind, Fault, Geometry, Rect, Stage};
 pub use meter::{Limits, Metrics};
-pub use raster::{Canvas, Raster, Recovered, RowCoverage};
+pub use raster::{BitMask, Canvas, KnownBitMask, PixelEvidence, Raster, Recovered, RowCoverage};

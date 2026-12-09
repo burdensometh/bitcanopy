@@ -62,3 +62,9 @@ There is one descriptor for each bit below depth. Plane payloads must follow the
 - Codec 2 uses the same packet stream, applied to the XOR difference from the previous reconstructed row of the same plane. The initial previous row is all zero, independently for each plane and band.
 
 The complete band's checksum is verified first. Plane-table identity, plane ranges, row syntax, reconstructed padding and plane checksums must also pass before a band contributes its samples. A valid checksum does not grant semantic validity.
+
+## Partial recovery and known bits
+
+Verification is isolated at the plane boundary. A band whose outer checksum differs is not discarded wholesale: the outer checksum failure is reported, and each plane is still accepted only when its table identity, descriptor bit weight and layout, row syntax, reconstructed padding, end position and payload checksum all pass. A plane that fails any of these is withheld together with its bit; every plane that passes still contributes its samples at the original coordinates.
+
+The decoder reports a per-pixel known-bit mask: bit `b` is set exactly when plane `b` was independently verified for that pixel. A clear bit means the sample bit is unknown and must not be treated as a verified zero. The mask is uniform over a band intersection because every plane is rebuilt and checked over all of its band rows before it contributes. Content whose spatial ownership cannot be confirmed (band signature, ordinal/first-y/row-count identity against the directory, or an unreadable/invalid band prefix) or whose bit weight cannot be confirmed (plane-table checksum failure, invalid or duplicate sample bit, or ambiguous overlapping ranges) stays entirely unknown; the band is rejected under its original ordinal and later bands are decoded and delivered at their original positions. Transport and resource-limit failures terminate the call rather than being silently salvaged.

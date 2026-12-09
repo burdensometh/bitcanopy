@@ -99,9 +99,22 @@ impl<R: Read + Seek> Archive<R> {
             let region = item.region;
             let event = match self.decode(band.ordinal, Some(region))? {
                 Attempt::Verified(decoded) => {
-                    let (report, output) = decoded.into_parts();
+                    let (report, output, known_bits) = decoded.into_parts();
                     let (zone, samples) = output.expect("decode with a region stages its output");
-                    sink.verified(band, zone, &samples)?;
+                    let full_mask = geometry.sample_mask();
+                    if report.is_complete() && known_bits == full_mask {
+                        sink.verified(band, zone, &samples)?;
+                    } else {
+                        let faults = report.faults().cloned().collect::<Vec<_>>();
+                        sink.verified_partial(
+                            band,
+                            zone,
+                            &samples,
+                            known_bits,
+                            geometry.depth(),
+                            &faults,
+                        )?;
+                    }
                     BandEvent::Verified(report)
                 }
                 Attempt::Rejected(fault) => {

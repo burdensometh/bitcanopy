@@ -23,7 +23,7 @@ Usage:
 Encoding options: --band-rows n, --codec adaptive|raw|zero-runs|xor-runs,
   --band-order forward|reverse, --plane-order forward|reverse, --details
   pack and pack-masks: --stream for forward row input
-Extraction options: --window x,y,w,h, --coverage <coverage.pgm>, --fill n, --metrics
+Extraction options: --window x,y,w,h, --coverage <coverage.pgm>, --bit-coverage <known-bits.pgm>, --fill n, --metrics
   extract: --strict, --stream
   repack rejects holes unless --fill is supplied
 Budget options: --max-input-bytes n, --max-plane-rows n, --max-row-packets n,
