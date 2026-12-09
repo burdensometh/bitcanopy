@@ -6,8 +6,8 @@ use bitcanopy::raster::{
     RepackOptions, SampleRows,
 };
 use bitcanopy::{
-    encode, Archive, Compression, DecodeOptions, EncodeOptions, ErrorKind, Limits, Raster, Rect,
-    RowCoverage, Stage,
+    encode, Archive, BandEvent, Compression, DecodeOptions, EncodeOptions, ErrorKind, Limits,
+    Raster, Rect, RowCoverage, Stage,
 };
 
 fn reference() -> Raster {
@@ -272,6 +272,175 @@ fn image_and_coverage_never_treat_fill_as_verified() {
     canvas.verified(band, canvas.window(), &[5, 5]).unwrap();
     assert_eq!(canvas.sample(1, 1), Some(5));
     assert!(canvas.require_complete().is_ok());
+}
+
+fn sparse_sample(x: u32, y: u32) -> u8 {
+    // Bit 1 is identically zero over the whole raster; bits 0 and 2 both vary.
+    let low = (x.wrapping_add(y) % 2) as u8;
+    let high = u8::from((x ^ y) % 3 != 0);
+    low | (high << 2)
+}
+
+fn sparse_raster() -> Raster {
+    let (width, height) = (9u32, 5u32);
+    let pixels = (0..height).flat_map(|y| (0..width).map(move |x| sparse_sample(x, y))).collect();
+    Raster::new(width, height, 3, pixels).unwrap()
+}
+
+fn sparse_archive(mode: Compression) -> Vec<u8> {
+    let image = sparse_raster();
+    let mut file = Cursor::new(Vec::new());
+    let options = EncodeOptions {
+        band_rows: 2,
+        compression: mode,
+        band_order: LayoutOrder::Reverse,
+        plane_order: LayoutOrder::Reverse,
+        ..EncodeOptions::default()
+    };
+    encode(&image, &mut file, options).unwrap();
+    file.into_inner()
+}
+
+#[test]
+fn zero_planes_are_omitted_but_other_weights_and_odd_tails_survive() {
+    let image = sparse_raster();
+    for mode in [Compression::Raw, Compression::ZeroRuns, Compression::XorRuns, Compression::Adaptive] {
+        let options = EncodeOptions {
+            band_rows: 2,
+            compression: mode,
+            band_order: LayoutOrder::Reverse,
+            plane_order: LayoutOrder::Reverse,
+            ..EncodeOptions::default()
+        };
+        let mut file = Cursor::new(Vec::new());
+        let report = encode(&image, &mut file, options).unwrap();
+        let bytes = file.into_inner();
+
+        // The writer reports no plane for the provably zero middle bit.
+        for band in &report.bands {
+            let bits: Vec<u8> = band.planes().map(|plane| plane.bit).collect();
+            assert!(!bits.contains(&1), "{mode:?}: zero middle plane was written");
+            assert!(bits.contains(&0) && bits.contains(&2), "{mode:?}: nonzero planes must stay");
+        }
+
+        // The band header's stored plane count matches the descriptors actually present.
+        for band in &report.bands {
+            let offset = band.entry.offset as usize;
+            let stored = bytes[offset + 14] as usize;
+            assert_eq!(stored, band.planes().count(), "{mode:?} band {} header count", band.entry.band.ordinal);
+            assert!(stored < 3, "{mode:?}: omission must shrink the plane table");
+        }
+
+        // Full and windowed reconstruction is exact, including the width=9 row tail bits.
+        let mut opened = Archive::open(Cursor::new(bytes.clone()), DecodeOptions::default()).unwrap();
+        let audit = opened.audit().unwrap();
+        assert!(audit.is_clean(), "{mode:?}: {:#?}", audit.faults().collect::<Vec<_>>());
+        let full = opened.extract(Rect::new(0, 0, 9, 5).unwrap(), 0).unwrap();
+        assert!(full.audit.is_clean());
+        for y in 0..5 {
+            assert_eq!(full.image.row(y).unwrap(), image.row(y).unwrap(), "{mode:?} full row {y}");
+        }
+        let window = Rect::new(3, 1, 5, 4).unwrap();
+        let mut reopened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+        let recovered = reopened.extract(window, 0).unwrap();
+        assert!(recovered.audit.is_clean());
+        let expected = image.view(window).unwrap();
+        for y in 0..window.height() {
+            assert_eq!(recovered.image.row(y).unwrap(), expected.row(y).unwrap(), "{mode:?} row {y}");
+        }
+    }
+}
+
+#[test]
+fn damage_to_an_omitted_plane_archive_reports_the_whole_band_missing() {
+    let image = sparse_raster();
+    let mut bytes = sparse_archive(Compression::Adaptive);
+    let damaged = band_start(&bytes, 1) + 24;
+    bytes[damaged] ^= 1;
+
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let recovered = opened.extract(opened.geometry().full_rect(), 6).unwrap();
+    assert_eq!(recovered.audit.verified(), 2);
+    let faults: Vec<_> = recovered.audit.faults().collect();
+    assert_eq!(faults.len(), 1);
+    assert_eq!(faults[0].band, Some(1));
+    assert_eq!(faults[0].kind, ErrorKind::Checksum);
+    assert_eq!(faults[0].stage, Stage::BandChecksum);
+
+    for y in 0..5 {
+        for x in 0..9 {
+            if (2..4).contains(&y) {
+                assert_eq!(recovered.image.sample(x, y), None);
+                assert_eq!(recovered.image.row(y).unwrap(), &[6; 9]);
+            } else {
+                assert_eq!(recovered.image.sample(x, y), image.pixel(x, y));
+            }
+        }
+    }
+    // A later healthy band remains independently readable.
+    let later = opened.audit_band(2).unwrap();
+    assert!(later.fault().is_none());
+}
+
+#[test]
+fn an_unverifiable_plane_table_never_implies_zero_planes() {
+    let mut bytes = sparse_archive(Compression::ZeroRuns);
+    let first = band_start(&bytes, 0);
+    // Claim zero stored descriptors; the band checksum fails before any implicit zero inference.
+    bytes[first + 14] = 0;
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let event = opened.audit_band(0).unwrap();
+    let fault = event.fault().expect("tampered plane count must reject the band");
+    assert_eq!(fault.kind, ErrorKind::Checksum);
+    assert_eq!(fault.band, Some(0));
+    assert!(opened.audit_band(1).unwrap().fault().is_none());
+}
+
+#[test]
+fn archives_with_explicit_planes_remain_readable() {
+    // Every bit position is used somewhere, so the writer stores all planes explicitly.
+    let pixels: Vec<u8> = (0..45).map(|index| (index % 8) as u8).collect();
+    let image = Raster::new(9, 5, 3, pixels).unwrap();
+    let mut file = Cursor::new(Vec::new());
+    let options = EncodeOptions { band_rows: 2, ..EncodeOptions::default() };
+    encode(&image, &mut file, options).unwrap();
+    let bytes = file.into_inner();
+
+    let mut opened = Archive::open(Cursor::new(bytes), DecodeOptions::default()).unwrap();
+    let audit = opened.audit().unwrap();
+    assert!(audit.is_clean());
+    for event in &audit.events {
+        if let BandEvent::Verified(report) = event {
+            assert_eq!(report.planes().count(), 3);
+        } else {
+            panic!("legacy-shaped archive rejected: {:?}", event.fault());
+        }
+    }
+    let recovered = opened.extract(Rect::new(0, 0, 9, 5).unwrap(), 0).unwrap();
+    assert!(recovered.audit.is_clean());
+    for y in 0..5 {
+        assert_eq!(recovered.image.row(y).unwrap(), image.row(y).unwrap());
+    }
+}
+
+#[test]
+fn entirely_zero_raster_round_trips_with_a_single_explicit_plane() {
+    let image = Raster::new(9, 5, 3, vec![0u8; 45]).unwrap();
+    for mode in [Compression::Raw, Compression::ZeroRuns, Compression::XorRuns, Compression::Adaptive] {
+        let mut file = Cursor::new(Vec::new());
+        encode(&image, &mut file, EncodeOptions { band_rows: 2, compression: mode, ..EncodeOptions::default() }).unwrap();
+        let mut opened = Archive::open(file, DecodeOptions::default()).unwrap();
+        let audit = opened.audit().unwrap();
+        assert!(audit.is_clean(), "{mode:?}");
+        for event in &audit.events {
+            if let BandEvent::Verified(report) = event {
+                assert_eq!(report.planes().count(), 1, "{mode:?}: band keeps one explicit plane");
+            }
+        }
+        let recovered = opened.extract(Rect::new(0, 0, 9, 5).unwrap(), 7).unwrap();
+        assert!(recovered.audit.is_clean());
+        assert!(recovered.image.pixels().iter().all(|&sample| sample == 0));
+    }
 }
 
 fn band_start(bytes: &[u8], index: usize) -> usize {

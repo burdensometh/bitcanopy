@@ -40,6 +40,9 @@ pub(super) fn read_band<'a, R: Read + Seek>(
         None => None,
     };
     let mut report = BandReport::new(entry);
+    // Bits without a descriptor are implicit zero planes. The band checksum and plane table
+    // have already verified above, so a missing descriptor is a proven-zero bit, not damage:
+    // the zero-initialized raster simply keeps that bit clear.
     for plane in plane_table.into_iter().flatten() {
         let stats = read_plane(source, meter, geometry, entry, plane, raster.as_mut())?;
         report.record_plane(stats);
@@ -123,7 +126,13 @@ fn read_plane_table<R: Read + Seek>(
     let mut planes = [None; 8];
     for (index, bytes) in descriptions.chunks_exact(PLANE_DESCRIPTOR_BYTES).enumerate() {
         let position = start + (index * PLANE_DESCRIPTOR_BYTES) as u64;
-        let descriptor = PlaneDescriptor::parse(bytes.try_into().expect("plane record size"), entry, geometry, position)?;
+        let descriptor = PlaneDescriptor::parse(
+            bytes.try_into().expect("plane record size"),
+            entry,
+            geometry,
+            band_header.planes,
+            position,
+        )?;
         let slot = &mut planes[usize::from(descriptor.bit)];
         if slot.is_some() {
             return Err(decorate(Fault::new(ErrorKind::PlaneIdentity, Stage::PlaneDescriptor, "duplicate plane bit"))

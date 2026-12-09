@@ -1,6 +1,6 @@
 # BitCanopy
 
-BitCanopy stores 1–8-bit raster samples in a seekable archive. Every band owns a vertical extent of the raster and carries each sample bit in a separately described plane. Logical band order, physical band order, and plane bit weights are independent. Use a window to read part of the raster or audit only its intersecting bands. The decoder reports unavailable bands by their original coordinates and continues at later healthy bands.
+BitCanopy stores 1–8-bit raster samples in a seekable archive. Every band owns a vertical extent of the raster and carries each sample bit in a separately described plane. Logical band order, physical band order, and plane bit weights are independent. A plane whose packed rows are all zero carries no descriptor or payload: the reader rebuilds that bit as zero once the whole band verifies. Use a window to read part of the raster or audit only its intersecting bands. The decoder reports unavailable bands by their original coordinates and continues at later healthy bands. Archives that store every plane explicitly remain readable.
 
 ## Running
 

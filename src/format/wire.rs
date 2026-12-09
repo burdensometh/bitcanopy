@@ -167,8 +167,8 @@ impl BandHeader {
         if u32_at(bytes, 4) != entry.band.ordinal || u32_at(bytes, 8) != entry.band.y || u16_at(bytes, 12) != entry.band.rows {
             return Err(fault(ErrorKind::BandIdentity, 4, "band coordinates or ordinal differ from directory"));
         }
-        if bytes[14] != geometry.depth() {
-            return Err(fault(ErrorKind::PlaneIdentity, 14, "band plane count must match sample depth"));
+        if bytes[14] == 0 || bytes[14] > geometry.depth() {
+            return Err(fault(ErrorKind::PlaneIdentity, 14, "stored plane count must be between one and the sample depth"));
         }
         if bytes[15] != 0 {
             return Err(fault(ErrorKind::ReservedField, 15, "band flags are reserved"));
@@ -234,6 +234,7 @@ impl PlaneDescriptor {
         bytes: &[u8; PLANE_DESCRIPTOR_BYTES],
         entry: Entry,
         geometry: Geometry,
+        stored_planes: u8,
         position: u64,
     ) -> Result<Self, Fault> {
         let bit = bytes[0];
@@ -256,7 +257,7 @@ impl PlaneDescriptor {
             stride: u32_at(bytes, 12),
             digest: u32_at(bytes, 16),
         };
-        let payload_start = BAND_HEADER_BYTES + usize::from(geometry.depth()) * PLANE_DESCRIPTOR_BYTES;
+        let payload_start = BAND_HEADER_BYTES + usize::from(stored_planes) * PLANE_DESCRIPTOR_BYTES;
         if (plane.offset as usize) < payload_start || plane.length == 0 || plane.end() > entry.length {
             return Err(fault(ErrorKind::PlaneLayout, 4, "plane span is empty or outside the band payload"));
         }

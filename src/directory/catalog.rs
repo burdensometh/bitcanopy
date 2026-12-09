@@ -161,7 +161,7 @@ fn verify_span(entry: Entry, header: Header, file_length: u64, position: u64) ->
     let complaint = |kind, message| {
         Fault::new(kind, Stage::Directory, message).at(position + 8).in_band(entry.band.ordinal)
     };
-    let minimum = BAND_HEADER_BYTES + usize::from(header.geometry.depth()) * (PLANE_DESCRIPTOR_BYTES + 1);
+    let minimum = BAND_HEADER_BYTES + PLANE_DESCRIPTOR_BYTES + 1;
     if entry.offset < header.payload_start() || entry.length < minimum as u64 {
         return Err(complaint(ErrorKind::Bounds, "band overlaps metadata or is shorter than its descriptors"));
     }

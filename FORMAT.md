@@ -39,7 +39,7 @@ Directory entries appear at their ordinal regardless of physical band order. Ent
 
 ## Band prefix and plane table
 
-The 20-byte prefix contains the ASCII marker BNDC, a four-byte ordinal, four-byte first y, two-byte row count, one-byte plane count, one reserved zero byte and a four-byte checksum over the plane table. The spatial identity must agree with the directory. The plane count equals the raster depth.
+The 20-byte prefix contains the ASCII marker BNDC, a four-byte ordinal, four-byte first y, two-byte row count, one-byte stored plane count, one reserved zero byte and a four-byte checksum over the plane table. The spatial identity must agree with the directory. The stored plane count is between one and the raster depth inclusive; it counts the descriptors that follow, which may be fewer than the depth.
 
 Each 20-byte plane descriptor contains the following fields.
 
@@ -53,7 +53,7 @@ Each 20-byte plane descriptor contains the following fields.
 | 12 | 4 | Rebuilt stride, ceiling(width / 8) |
 | 16 | 4 | Checksum over this plane payload |
 
-There is one descriptor for each bit below depth. Plane payloads must follow the descriptor table, remain within the band, and occupy disjoint byte ranges. Payloads are issued in logical row order. Within each row, the leftmost pixel occupies the most significant bit of the first byte. The last byte's unused low bits are zero.
+There is at most one descriptor for each bit below depth; descriptor bits must be unique. A bit with no descriptor is an implicit zero plane: every sample of that bit in the band is reconstructed as zero, including the unused low bits of each row's last byte. Writers may omit only planes whose packed rows are all zero, and must keep at least one descriptor per band. Plane payloads must follow the descriptor table, remain within the band, and occupy disjoint byte ranges. Payloads are issued in logical row order. Within each row, the leftmost pixel occupies the most significant bit of the first byte. The last byte's unused low bits are zero.
 
 ## Codecs
 
@@ -61,4 +61,4 @@ There is one descriptor for each bit below depth. Plane payloads must follow the
 - Codec 1 has one packet stream per row. A 16-bit length gives the byte count of that row's packet stream. A control byte with high bit clear yields a zero run. A control byte with high bit set is followed by its literal run bytes. Both counts are one plus the low seven bits. Each stream must consume the declared length and rebuild exactly one stride.
 - Codec 2 uses the same packet stream, applied to the XOR difference from the previous reconstructed row of the same plane. The initial previous row is all zero, independently for each plane and band.
 
-The complete band's checksum is verified first. Plane-table identity, plane ranges, row syntax, reconstructed padding and plane checksums must also pass before a band contributes its samples. A valid checksum does not grant semantic validity.
+The complete band's checksum is verified first. Plane-table identity, plane ranges, row syntax, reconstructed padding and plane checksums must also pass before a band contributes its samples. A valid checksum does not grant semantic validity. Implicit zero planes are inferred only after the whole band passes these checks; any failure reports the band by its original coordinates as unavailable, and later bands remain readable. Archives whose table stores one descriptor per bit continue to decode unchanged.
